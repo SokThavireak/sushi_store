@@ -11,6 +11,7 @@
   data-order-id="<%= orderId %>"
   data-is-online="<%= isOnline ? 'true' : 'false' %>"
   data-is-paid="<%= isPaidOrder ? 'true' : 'false' %>"
+  data-is-closed="<%= isCancelledOrRefunded ? 'true' : 'false' %>"
   data-needs-reconciliation="<%= isPaidReconciliation ? 'true' : 'false' %>"
   class="min-h-screen flex items-center justify-center px-4 pt-32 pb-20 bg-[#0B0C10] text-sand"
 >
@@ -20,8 +21,16 @@
       <span class="text-[10px] uppercase tracking-[0.3em] text-gold font-sans block mb-2">
         ABA PayWay KHQR · Verified Settlement
       </span>
-      <h1 class="font-serif text-3xl uppercase tracking-[0.08em] text-[#F5F5F0]">
-        Complete Payment
+      <h1 id="payment-heading" class="font-serif text-3xl uppercase tracking-[0.08em] text-[#F5F5F0]">
+        <% if (isPaidReconciliation) { %>
+          Payment Received
+        <% } else if (isPaidOrder) { %>
+          Payment Verified
+        <% } else if (isCancelledOrRefunded) { %>
+          Order <%= order.status %>
+        <% } else { %>
+          Complete Payment
+        <% } %>
       </h1>
       <p class="text-xs text-sand-muted mt-2 font-mono">
         Order #<%= orderId %>
@@ -34,7 +43,15 @@
     <!-- Amount & Distinct Status Badges -->
     <div class="bg-[#181A22] p-5 border border-white/10 mb-6 flex items-center justify-between">
       <div>
-        <span class="text-[10px] uppercase tracking-[0.22em] text-sand-muted block">Total Due (USD)</span>
+        <span id="payment-amount-label" class="text-[10px] uppercase tracking-[0.22em] text-sand-muted block">
+          <% if (isPaidOrder) { %>
+            Amount Paid (USD)
+          <% } else if (isCancelledOrRefunded) { %>
+            Order Total (USD)
+          <% } else { %>
+            Total Due (USD)
+          <% } %>
+        </span>
         <span class="font-serif text-3xl text-gold">$<%= amount %></span>
       </div>
       <div class="text-right space-y-1.5">
@@ -62,7 +79,7 @@
         <% } else if (isPaidOrder) { %>
           Payment verified by ABA PayWay. Your order has been released to the kitchen.
         <% } else if (isCancelledOrRefunded) { %>
-          This order has been cancelled. Payment is no longer required.
+          This order has been <%= order.status.toLowerCase() %>. Do not pay — payment is no longer accepted for this order.
         <% } else { %>
           Scan the KHQR code below with ABA Mobile or any KHQR banking app. Verification updates automatically.
         <% } %>
@@ -70,7 +87,7 @@
     </div>
 
     <!-- QR Code & ABA Mobile Deep Link -->
-    <% if (!isPaidOrder && payment && (payment.qrImage || payment.qrString)) { %>
+    <% if (!isPaidOrder && !isCancelledOrRefunded && payment && (payment.qrImage || payment.qrString)) { %>
       <div id="qr-section" class="text-center space-y-5">
         <% if (payment.qrImage) { %>
           <div class="inline-block bg-white p-4 border border-gold/40 shadow-lg">
@@ -103,7 +120,7 @@
 
     <!-- Action Buttons -->
     <div class="mt-8 pt-6 border-t border-white/10 space-y-3">
-      <% if (!isPaidOrder) { %>
+      <% if (!isPaidOrder && !isCancelledOrRefunded) { %>
         <button id="check-status-btn" type="button" onclick="checkPaymentStatus(true)" class="btn-haute w-full">
           <i class="fa-solid fa-rotate text-xs"></i>
           <span>Check Payment Status</span>
@@ -123,6 +140,7 @@
     const orderId = paymentRoot ? (paymentRoot.dataset.orderId || '') : '';
     const isOnline = paymentRoot ? paymentRoot.dataset.isOnline === 'true' : false;
     let isPaid = paymentRoot ? paymentRoot.dataset.isPaid === 'true' : false;
+    let isClosed = paymentRoot ? paymentRoot.dataset.isClosed === 'true' : false;
     const initialNeedsReconciliation = paymentRoot ? paymentRoot.dataset.needsReconciliation === 'true' : false;
     let pollTimer = null;
     let inFlight = false;
@@ -133,6 +151,19 @@
     const statusIcon = document.getElementById('verify-status-icon');
     const qrSection = document.getElementById('qr-section');
     const checkBtn = document.getElementById('check-status-btn');
+    const headingEl = document.getElementById('payment-heading');
+    const amountLabelEl = document.getElementById('payment-amount-label');
+
+    function hidePaymentControls() {
+      if (qrSection) {
+        if (qrSection.classList) qrSection.classList.add('hidden');
+        if (typeof qrSection.remove === 'function') qrSection.remove();
+      }
+      if (checkBtn) {
+        if (checkBtn.classList) checkBtn.classList.add('hidden');
+        if (typeof checkBtn.remove === 'function') checkBtn.remove();
+      }
+    }
 
     function setVisualState(iconClass, message, paymentStatus, orderStatus) {
       if (statusIcon) statusIcon.className = iconClass;
@@ -142,7 +173,7 @@
     }
 
     async function checkPaymentStatus(manual) {
-      if (!isOnline || isPaid || inFlight) return;
+      if (!isOnline || isPaid || isClosed || inFlight) return;
       inFlight = true;
 
       if (manual && checkBtn) {
@@ -163,10 +194,15 @@
         if (res.ok && data.paid) {
           isPaid = true;
           if (pollTimer) clearInterval(pollTimer);
-          if (qrSection) qrSection.classList.add('hidden');
-          if (checkBtn) checkBtn.classList.add('hidden');
+          hidePaymentControls();
 
           const needsReconciliation = Boolean(data.needsReconciliation) || !data.releasedToKitchenAt;
+          if (headingEl) {
+            headingEl.textContent = needsReconciliation ? 'Payment Received' : 'Payment Verified';
+          }
+          if (amountLabelEl) {
+            amountLabelEl.textContent = 'Amount Paid (USD)';
+          }
           setVisualState(
             needsReconciliation
               ? 'fa-solid fa-circle-info text-amber-400 mt-0.5'
@@ -186,6 +222,26 @@
               needsReconciliation ? 'warning' : 'success'
             );
           }
+          return;
+        }
+
+        const isClosedOrder = data.orderStatus === 'Cancelled' || data.orderStatus === 'Refunded';
+        if (res.ok && isClosedOrder) {
+          isClosed = true;
+          if (pollTimer) clearInterval(pollTimer);
+          hidePaymentControls();
+          if (headingEl) {
+            headingEl.textContent = `Order ${data.orderStatus}`;
+          }
+          if (amountLabelEl) {
+            amountLabelEl.textContent = 'Order Total (USD)';
+          }
+          setVisualState(
+            'fa-solid fa-ban text-crimson mt-0.5',
+            `This order has been ${data.orderStatus.toLowerCase()}. Do not pay — payment is no longer accepted for this order.`,
+            data.paymentStatus || 'PENDING',
+            data.orderStatus
+          );
           return;
         }
 
@@ -243,13 +299,15 @@
 
     window.checkPaymentStatus = checkPaymentStatus;
 
-    if (isOnline && !isPaid) {
+    if (isOnline && !isPaid && !isClosed) {
       checkPaymentStatus(false);
       pollTimer = setInterval(() => checkPaymentStatus(false), 4000);
     } else if (isPaid && statusIcon) {
       statusIcon.className = initialNeedsReconciliation
         ? 'fa-solid fa-circle-info text-amber-400 mt-0.5'
         : 'fa-solid fa-circle-check text-emerald-400 mt-0.5';
+    } else if (isClosed && statusIcon) {
+      statusIcon.className = 'fa-solid fa-ban text-crimson mt-0.5';
     }
   })();
 </script>

@@ -1,7 +1,9 @@
 import { canAccessOrder } from "../middleware/auth.js";
 import {
   isOnlineOrder,
+  isOrderEligibleForKitchenRelease,
   isOrderPaidNeedingReconciliation,
+  isOrderPaymentSettled,
   serializePaymentForClient,
   verifyOnlineOrderPayment,
 } from "../services/paymentWorkflow.js";
@@ -35,6 +37,14 @@ export const renderPaymentPage = async (req, res) => {
         );
         if (txRes.rows.length > 0) {
           payment = serializePaymentForClient(txRes.rows[0]);
+          if (isOrderPaymentSettled(order) || !isOrderEligibleForKitchenRelease(order)) {
+            payment = {
+              ...payment,
+              qrImage: null,
+              qrString: null,
+              abapayDeeplink: null,
+            };
+          }
         }
       } catch (txErr) {
         console.error("[PAYMENT_PAGE_TX_LOOKUP_ERROR]", txErr.message);

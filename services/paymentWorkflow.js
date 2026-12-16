@@ -209,6 +209,193 @@ export function validateStaffOrderMutation(order, { nextStatus, nextPaymentMetho
 }
 
 /**
+ * Atomically apply a staff order status/detail write under a database row lock.
+ * Refuses stale updates with 409 Conflict so cancellation and ABA approval can
+ * never both win or overwrite each other out of order.
+ */
+export async function updateStaffOrderStatusAtomically({
+  pool,
+  orderId,
+  nextStatus,
+  nextPaymentMethod,
+  pickupLocation,
+  tableNumber,
+  expectedStatus,
+  expectedPaymentStatus,
+  includeDetails = false,
+}) {
+  if (!pool || typeof pool.connect !== "function") {
+    return {
+      ok: false,
+      statusCode: 503,
+      error: "Database connection unavailable for atomic order update.",
+    };
+  }
+
+  const client = await pool.connect();
+  let inTransaction = false;
+  try {
+    await client.query("BEGIN");
+    inTransaction = true;
+
+    const lockedRes = await client.query(
+      "SELECT * FROM orders WHERE id = $1 FOR UPDATE",
+      [orderId]
+    );
+    if (lockedRes.rows.length === 0) {
+      await client.query("ROLLBACK");
+      inTransaction = false;
+      return { ok: false, statusCode: 404, error: "Order not found" };
+    }
+
+    const lockedOrder = lockedRes.rows[0];
+    const guard = validateStaffOrderMutation(lockedOrder, {
+      nextStatus,
+      nextPaymentMethod,
+    });
+    if (!guard.allowed) {
+      await client.query("ROLLBACK");
+      inTransaction = false;
+      return { ok: false, statusCode: guard.statusCode, error: guard.error };
+    }
+
+    const hasExpectedStatus =
+      expectedStatus !== undefined &&
+      expectedStatus !== null &&
+      String(expectedStatus).trim() !== "";
+    const hasExpectedPaymentStatus =
+      expectedPaymentStatus !== undefined &&
+      expectedPaymentStatus !== null &&
+      String(expectedPaymentStatus).trim() !== "";
+
+    if (
+      hasExpectedStatus &&
+      String(lockedOrder.status || "") !== String(expectedStatus).trim()
+    ) {
+      await client.query("ROLLBACK");
+      inTransaction = false;
+      return {
+        ok: false,
+        statusCode: 409,
+        code: "STALE_ORDER_STATE",
+        error: "Order state changed before this update could be applied. Refresh and try again.",
+        order: lockedOrder,
+      };
+    }
+
+    if (
+      hasExpectedPaymentStatus &&
+      String(lockedOrder.payment_status || "").toUpperCase() !==
+        String(expectedPaymentStatus).trim().toUpperCase()
+    ) {
+      await client.query("ROLLBACK");
+      inTransaction = false;
+      return {
+        ok: false,
+        statusCode: 409,
+        code: "STALE_ORDER_STATE",
+        error: "Order payment state changed before this update could be applied. Refresh and try again.",
+        order: lockedOrder,
+      };
+    }
+
+    // Even without explicit optimistic-lock fields, never let an unguarded Cancelled write
+    // overwrite an online order that ABA approval already paid and released to the kitchen.
+    if (
+      !hasExpectedStatus &&
+      !hasExpectedPaymentStatus &&
+      isOnlineOrder(lockedOrder) &&
+      String(nextStatus || "") === "Cancelled" &&
+      isOrderPaidAndReleased(lockedOrder) &&
+      String(lockedOrder.status || "") !== "Cancel Requested"
+    ) {
+      await client.query("ROLLBACK");
+      inTransaction = false;
+      return {
+        ok: false,
+        statusCode: 409,
+        code: "STALE_ORDER_STATE",
+        error: "Online order was already paid and released to the kitchen. Refresh and review current order state.",
+        order: lockedOrder,
+      };
+    }
+
+    const isReleased = Boolean(lockedOrder.released_to_kitchen_at);
+
+    const updateRes = includeDetails
+      ? await client.query(
+          `UPDATE orders
+           SET status = $1,
+               payment_method = $2,
+               pickup_location = $3,
+               table_number = $4
+           WHERE id = $5
+             AND status = $6
+             AND payment_status IS NOT DISTINCT FROM $7
+             AND (released_to_kitchen_at IS NOT NULL) = $8
+           RETURNING *`,
+          [
+            nextStatus,
+            nextPaymentMethod,
+            pickupLocation,
+            tableNumber,
+            lockedOrder.id,
+            lockedOrder.status,
+            lockedOrder.payment_status,
+            isReleased,
+          ]
+        )
+      : await client.query(
+          `UPDATE orders
+           SET status = $1
+           WHERE id = $2
+             AND status = $3
+             AND payment_status IS NOT DISTINCT FROM $4
+             AND (released_to_kitchen_at IS NOT NULL) = $5
+           RETURNING *`,
+          [
+            nextStatus,
+            lockedOrder.id,
+            lockedOrder.status,
+            lockedOrder.payment_status,
+            isReleased,
+          ]
+        );
+
+    if (updateRes.rows.length === 0) {
+      await client.query("ROLLBACK");
+      inTransaction = false;
+      return {
+        ok: false,
+        statusCode: 409,
+        code: "STALE_ORDER_STATE",
+        error: "Order state changed concurrently. Refresh and try again.",
+      };
+    }
+
+    await client.query("COMMIT");
+    inTransaction = false;
+    return {
+      ok: true,
+      statusCode: 200,
+      order: updateRes.rows[0],
+    };
+  } catch (err) {
+    if (inTransaction) {
+      try {
+        await client.query("ROLLBACK");
+      } catch {
+        // Ignore rollback error
+      }
+    }
+    console.error("[STAFF_ORDER_UPDATE_ERROR]", err.message);
+    return { ok: false, statusCode: 500, error: "Error updating order" };
+  } finally {
+    client.release();
+  }
+}
+
+/**
  * Compute deterministic fingerprint for a customer online checkout attempt.
  */
 export function computeCheckoutFingerprint({ userId, pickupLocation, cartItems, idempotencyKey }) {

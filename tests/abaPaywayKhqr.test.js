@@ -17,6 +17,7 @@ import {
   createOrderFromCart,
   verifyOnlineOrderPayment,
   validateStaffOrderMutation,
+  updateStaffOrderStatusAtomically,
   fetchStaffOrdersAndReconciliation,
   STAFF_VISIBLE_ORDER_SQL,
   STAFF_RECONCILIATION_ORDER_SQL,
@@ -28,7 +29,12 @@ import {
   verifyOrderPayment,
   handleAbaCallback,
 } from "../controllers/paymentController.js";
-import { processStaffCheckout } from "../controllers/orderController.js";
+import {
+  processStaffCheckout,
+  updateAdminOrderStatusApi,
+  handleAdminOrderRequestApi,
+  updateAdminOrderDetailsApi,
+} from "../controllers/orderController.js";
 
 const DUMMY_ENV = {
   ABA_MERCHANT_ID: "dummy_merchant_001",
@@ -413,7 +419,51 @@ function createIsolatedFixtureDb() {
         return { rows: [order], rowCount: 1 };
       }
 
-      // Update order status (e.g., cancellation during verification)
+      // Guarded atomic staff status + details update (precision-safe release nullness guard)
+      if (upper.startsWith("UPDATE ORDERS SET STATUS = $1, PAYMENT_METHOD = $2")) {
+        const [
+          nextStatus,
+          nextPaymentMethod,
+          pickupLocation,
+          tableNumber,
+          orderId,
+          expectedStatus,
+          expectedPaymentStatus,
+          expectedIsReleased,
+        ] = params;
+        const order = working.orders.find(
+          (o) =>
+            String(o.id) === String(orderId) &&
+            o.status === expectedStatus &&
+            o.payment_status === expectedPaymentStatus &&
+            Boolean(o.released_to_kitchen_at !== null) === Boolean(expectedIsReleased)
+        );
+        if (!order) return { rows: [], rowCount: 0 };
+        order.status = nextStatus;
+        order.payment_method = nextPaymentMethod;
+        order.pickup_location = pickupLocation;
+        order.table_number = tableNumber;
+        return { rows: [order], rowCount: 1 };
+      }
+
+      // Guarded atomic staff status update (precision-safe release nullness guard)
+      if (
+        upper.startsWith("UPDATE ORDERS SET STATUS = $1 WHERE ID = $2 AND STATUS = $3")
+      ) {
+        const [nextStatus, orderId, expectedStatus, expectedPaymentStatus, expectedIsReleased] = params;
+        const order = working.orders.find(
+          (o) =>
+            String(o.id) === String(orderId) &&
+            o.status === expectedStatus &&
+            o.payment_status === expectedPaymentStatus &&
+            Boolean(o.released_to_kitchen_at !== null) === Boolean(expectedIsReleased)
+        );
+        if (!order) return { rows: [], rowCount: 0 };
+        order.status = nextStatus;
+        return { rows: [order], rowCount: 1 };
+      }
+
+      // Update order status (e.g., direct test helper)
       if (upper.startsWith("UPDATE ORDERS SET STATUS = $1 WHERE ID = $2")) {
         const [nextStatus, orderId] = params;
         const order = working.orders.find((o) => String(o.id) === String(orderId));
@@ -1185,10 +1235,72 @@ test("SUSHI-PAY-002 AC1: Cancellation during in-flight ABA verification records 
   });
   await checkStarted;
 
-  // While verification is in flight, staff cancels the unpaid online order
-  const preCancelOrder = db.getState().orders.find((o) => o.id === orderId);
-  assert.equal(validateStaffOrderMutation(preCancelOrder, { nextStatus: "Cancelled" }).allowed, true);
-  await db.query("UPDATE orders SET status = $1 WHERE id = $2", ["Cancelled", orderId]);
+  // While verification is in flight, staff cancels the unpaid online order atomically
+  const cancelRes = await updateStaffOrderStatusAtomically({
+    pool: db,
+    orderId,
+    nextStatus: "Cancelled",
+    expectedStatus: "Awaiting Payment",
+    expectedPaymentStatus: "PENDING",
+  });
+  assert.equal(cancelRes.ok, true);
+  assert.equal(cancelRes.statusCode, 200);
+  assert.equal(cancelRes.order.status, "Cancelled");
+
+  // 0. Refresh BEFORE late approval: Cancelled + PENDING must NEVER offer QR, deep link, or payment solicitation
+  const preApprovalPageRes = createMockRes();
+  await renderPaymentPage({ params: { id: orderId }, user: customer, pool: db }, preApprovalPageRes);
+  assert.equal(preApprovalPageRes.view, "website/payment");
+  assert.equal(preApprovalPageRes.locals.payment.tranId, originalTranId);
+  assert.equal(preApprovalPageRes.locals.payment.qrImage, null);
+  assert.equal(preApprovalPageRes.locals.payment.qrString, null);
+  assert.equal(preApprovalPageRes.locals.payment.abapayDeeplink, null);
+
+  const paymentTpl = fs.readFileSync(path.resolve("views/website/payment.ejs"), "utf8");
+  const preApprovalHtml = ejs.render(paymentTpl, preApprovalPageRes.locals);
+  const preApprovalMarkup = preApprovalHtml.replace(/<script>[\s\S]*?<\/script>/g, "");
+  assert.ok(preApprovalMarkup.includes("Order Cancelled"));
+  assert.ok(preApprovalMarkup.includes("Do not pay"));
+  assert.equal(preApprovalMarkup.includes("Complete Payment"), false);
+  assert.equal(preApprovalMarkup.includes("Total Due"), false);
+  assert.equal(preApprovalMarkup.includes('id="qr-section"'), false);
+  assert.equal(preApprovalMarkup.includes('id="aba-deeplink-btn"'), false);
+  assert.equal(preApprovalMarkup.includes('id="check-status-btn"'), false);
+  assert.ok(preApprovalMarkup.includes('data-is-closed="true"'));
+
+  // Refreshed Cancelled + PENDING page script does not poll
+  const preScriptMatch = preApprovalHtml.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(preScriptMatch);
+  const preFetchCalls = [];
+  const preIntervalCalls = [];
+  const preIcon = { className: "" };
+  vm.runInNewContext(preScriptMatch[1], {
+    window: {},
+    encodeURIComponent,
+    document: {
+      getElementById: (id) => {
+        if (id === "payment-page") {
+          return {
+            dataset: {
+              orderId: String(orderId),
+              isOnline: "true",
+              isPaid: "false",
+              isClosed: "true",
+              needsReconciliation: "false",
+            },
+          };
+        }
+        if (id === "verify-status-icon") return preIcon;
+        return null;
+      },
+    },
+    fetch: async (url) => preFetchCalls.push(url),
+    setInterval: (fn, ms) => preIntervalCalls.push(ms),
+    clearInterval: () => {},
+  });
+  assert.equal(preFetchCalls.length, 0);
+  assert.equal(preIntervalCalls.length, 0);
+  assert.ok(preIcon.className.includes("fa-ban"));
 
   // ABA now confirms payment for the original reference
   releaseCheck();
@@ -1272,8 +1384,9 @@ test("SUSHI-PAY-002 AC1: Cancellation during in-flight ABA verification records 
   await renderPaymentPage({ params: { id: orderId }, user: customer, pool: db }, pageRes);
   assert.equal(pageRes.view, "website/payment");
   assert.equal(pageRes.locals.needsReconciliation, true);
+  assert.equal(pageRes.locals.payment.qrImage, null);
+  assert.equal(pageRes.locals.payment.abapayDeeplink, null);
 
-  const paymentTpl = fs.readFileSync(path.resolve("views/website/payment.ejs"), "utf8");
   const rawScriptMatch = paymentTpl.match(/<script>([\s\S]*?)<\/script>/);
   assert.ok(rawScriptMatch);
   assert.equal(/<%|%>/.test(rawScriptMatch[1]), false, "payment.ejs inline script must contain no EJS tokens");
@@ -1281,11 +1394,17 @@ test("SUSHI-PAY-002 AC1: Cancellation during in-flight ABA verification records 
 
   const customerHtml = ejs.render(paymentTpl, pageRes.locals);
   const customerMarkupWithoutScript = customerHtml.replace(/<script>[\s\S]*?<\/script>/g, "");
+  assert.ok(customerMarkupWithoutScript.includes("Payment Received"));
   assert.ok(customerMarkupWithoutScript.includes("Payment received and recorded by ABA PayWay"));
+  assert.ok(customerMarkupWithoutScript.includes("Do not pay again"));
+  assert.equal(customerMarkupWithoutScript.includes("Complete Payment"), false);
+  assert.equal(customerMarkupWithoutScript.includes("Total Due"), false);
   assert.equal(customerMarkupWithoutScript.includes("Your order has been released to the kitchen"), false);
   assert.equal(customerMarkupWithoutScript.includes('id="qr-section"'), false, "QR section must not be shown after payment received");
+  assert.equal(customerMarkupWithoutScript.includes('id="aba-deeplink-btn"'), false, "Deep link must not be shown after payment received");
   assert.equal(customerMarkupWithoutScript.includes('id="check-status-btn"'), false, "Check status button must not prompt to pay again");
   assert.ok(customerMarkupWithoutScript.includes('data-is-paid="true"'));
+  assert.ok(customerMarkupWithoutScript.includes('data-is-closed="true"'));
   assert.ok(customerMarkupWithoutScript.includes('data-needs-reconciliation="true"'));
 
   const renderedScriptMatch = customerHtml.match(/<script>([\s\S]*?)<\/script>/);
@@ -1417,4 +1536,285 @@ test("SUSHI-PAY-002 AC2 & AC3: Concurrent callback and polling requests for the 
   assert.equal(statusRes.body.orderStatus, dbOrder.status);
   assert.equal(statusRes.body.needsReconciliation, false);
   assert.deepEqual(statusRes.body.releasedToKitchenAt, dbOrder.released_to_kitchen_at);
+});
+
+test("SUSHI-PAY-002 AC1 (approval wins): Stale staff cancellation cannot overwrite an already-released online order (409), and an open payment page stops polling and removes payment controls when it learns of cancellation", async () => {
+  const db = createIsolatedFixtureDb();
+  const customer = { id: 10, email: "guest@example.test", role: "user" };
+  const abaClient = createStubAbaClient();
+
+  const created = await createOrderFromCart({
+    pool: db,
+    user: customer,
+    body: { pickup_location: "Murakami Central" },
+    env: DUMMY_ENV,
+    abaClient,
+  });
+  assert.equal(created.statusCode, 201);
+  const orderId = created.payload.orderId;
+
+  // Approval wins first: payment recorded and order released to kitchen
+  const verified = await verifyOnlineOrderPayment({
+    pool: db,
+    orderId,
+    actor: customer,
+    env: DUMMY_ENV,
+    abaClient,
+  });
+  assert.equal(verified.statusCode, 200);
+  assert.equal(verified.payload.paid, true);
+  assert.equal(verified.payload.newlyReleased, true);
+  assert.equal(verified.payload.orderStatus, "Pending");
+  assert.ok(verified.payload.releasedToKitchenAt);
+
+  const staff = { id: 99, email: "staff@example.test", role: "admin" };
+
+  // Stale staff cancellation via real PATCH /api/admin/orders/:id/status (old expected state) -> HTTP 409
+  const stalePatchExpectedRes = createMockRes();
+  await updateAdminOrderStatusApi(
+    {
+      params: { id: orderId },
+      body: { status: "Cancelled", expected_status: "Awaiting Payment", expected_payment_status: "PENDING" },
+      user: staff,
+      pool: db,
+      ip: "127.0.0.1",
+    },
+    stalePatchExpectedRes
+  );
+  assert.equal(stalePatchExpectedRes.statusCode, 409);
+  assert.equal(stalePatchExpectedRes.body.code, "STALE_ORDER_STATE");
+
+  // Stale unguarded staff cancellation via real PATCH /api/admin/orders/:id/status (no expected fields) -> HTTP 409
+  const stalePatchBareRes = createMockRes();
+  await updateAdminOrderStatusApi(
+    {
+      params: { id: orderId },
+      body: { status: "Cancelled" },
+      user: staff,
+      pool: db,
+      ip: "127.0.0.1",
+    },
+    stalePatchBareRes
+  );
+  assert.equal(stalePatchBareRes.statusCode, 409);
+  assert.equal(stalePatchBareRes.body.code, "STALE_ORDER_STATE");
+
+  // Stale detail update via real PUT /api/admin/orders/update/:id -> HTTP 409
+  const stalePutDetailsRes = createMockRes();
+  await updateAdminOrderDetailsApi(
+    {
+      params: { id: orderId },
+      body: {
+        status: "Cancelled",
+        payment_method: "ABA_KHQR",
+        pickup_location: "Murakami Central",
+        table_number: null,
+        expected_status: "Awaiting Payment",
+        expected_payment_status: "PENDING",
+      },
+      user: staff,
+      pool: db,
+      ip: "127.0.0.1",
+    },
+    stalePutDetailsRes
+  );
+  assert.equal(stalePutDetailsRes.statusCode, 409);
+  assert.equal(stalePutDetailsRes.body.code, "STALE_ORDER_STATE");
+
+  // Stale handle-request via real POST /api/admin/orders/handle-request/:id (expects Cancel Requested) -> HTTP 409
+  const staleHandleReqRes = createMockRes();
+  await handleAdminOrderRequestApi(
+    {
+      params: { id: orderId },
+      body: { action: "approve_cancel" },
+      user: staff,
+      pool: db,
+      ip: "127.0.0.1",
+    },
+    staleHandleReqRes
+  );
+  assert.equal(staleHandleReqRes.statusCode, 409);
+  assert.equal(staleHandleReqRes.body.code, "STALE_ORDER_STATE");
+
+  // Committed DB state remains PAID, Pending, released to kitchen, and visible in active queue
+  const dbOrder = db.getState().orders.find((o) => o.id === orderId);
+  assert.equal(dbOrder.payment_status, "PAID");
+  assert.equal(dbOrder.status, "Pending");
+  assert.ok(dbOrder.released_to_kitchen_at);
+
+  const staffData = await fetchStaffOrdersAndReconciliation(db, {});
+  assert.equal(staffData.orders.length, 1);
+  assert.equal(staffData.orders[0].id, orderId);
+  assert.equal(staffData.reconciliationOrders.length, 0);
+
+  // Normal successful staff transitions via real API handlers on the released paid order
+  // (including Preparing right after verified release with NOW() without false 409)
+  const normalPreparingRes = createMockRes();
+  await updateAdminOrderStatusApi(
+    {
+      params: { id: orderId },
+      body: { status: "Preparing", expected_status: "Pending", expected_payment_status: "PAID" },
+      user: staff,
+      pool: db,
+      ip: "127.0.0.1",
+    },
+    normalPreparingRes
+  );
+  assert.equal(normalPreparingRes.statusCode, 200);
+  assert.equal(normalPreparingRes.body.success, true);
+  assert.equal(db.getState().orders.find((o) => o.id === orderId).status, "Preparing");
+
+  const normalDetailsRes = createMockRes();
+  await updateAdminOrderDetailsApi(
+    {
+      params: { id: orderId },
+      body: {
+        status: "Completed",
+        payment_method: "ABA_KHQR",
+        pickup_location: "Murakami Central",
+        table_number: null,
+        expected_status: "Preparing",
+        expected_payment_status: "PAID",
+      },
+      user: staff,
+      pool: db,
+      ip: "127.0.0.1",
+    },
+    normalDetailsRes
+  );
+  assert.equal(normalDetailsRes.statusCode, 200);
+  assert.equal(normalDetailsRes.body.success, true);
+  assert.equal(db.getState().orders.find((o) => o.id === orderId).status, "Completed");
+
+  // Counter order created with released_to_kitchen_at = NOW() also transitions to Preparing without false 409
+  const counterCreated = await createOrderFromCart({
+    pool: db,
+    user: { id: 99, email: "staff@example.test", role: "cashier", assigned_location_id: 1 },
+    body: { table_number: "7", payment_method: "Cash" },
+    env: DUMMY_ENV,
+    abaClient,
+  });
+  assert.equal(counterCreated.statusCode, 201);
+  const counterOrderId = counterCreated.payload.orderId;
+  const counterPreparingRes = createMockRes();
+  await updateAdminOrderStatusApi(
+    {
+      params: { id: counterOrderId },
+      body: { status: "Preparing", expected_status: "Pending", expected_payment_status: "UNPAID" },
+      user: staff,
+      pool: db,
+      ip: "127.0.0.1",
+    },
+    counterPreparingRes
+  );
+  assert.equal(counterPreparingRes.statusCode, 200);
+  assert.equal(counterPreparingRes.body.success, true);
+  assert.equal(db.getState().orders.find((o) => o.id === counterOrderId).status, "Preparing");
+
+  // Normal handle-request approve_cancel succeeds (HTTP 200) when order is genuinely in Cancel Requested
+  await db.query("UPDATE orders SET status = $1 WHERE id = $2", ["Cancel Requested", orderId]);
+  const validHandleReqRes = createMockRes();
+  await handleAdminOrderRequestApi(
+    {
+      params: { id: orderId },
+      body: { action: "approve_cancel" },
+      user: staff,
+      pool: db,
+      ip: "127.0.0.1",
+    },
+    validHandleReqRes
+  );
+  assert.equal(validHandleReqRes.statusCode, 200);
+  assert.equal(validHandleReqRes.body.success, true);
+  assert.equal(db.getState().orders.find((o) => o.id === orderId).status, "Cancelled");
+
+  // Open customer payment page that learns of cancellation during polling stops polling and strips payment controls
+  const paymentTpl = fs.readFileSync(path.resolve("views/website/payment.ejs"), "utf8");
+  const openHtml = ejs.render(paymentTpl, {
+    orderId: 555,
+    amount: "10.00",
+    isOnline: true,
+    order: { id: 555, status: "Awaiting Payment", payment_status: "PENDING", released_to_kitchen_at: null },
+    payment: {
+      tranId: "SS555OPEN",
+      qrImage: "data:image/png;base64,QR",
+      abapayDeeplink: "abamobilebank://pay?id=555",
+    },
+  });
+  const openScriptMatch = openHtml.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(openScriptMatch);
+
+  let qrRemoved = false;
+  let btnRemoved = false;
+  let clearedTimerId = null;
+  let fetchCount = 0;
+  const elements = {
+    "payment-page": {
+      dataset: {
+        orderId: "555",
+        isOnline: "true",
+        isPaid: "false",
+        isClosed: "false",
+        needsReconciliation: "false",
+      },
+    },
+    "payment-status-badge": { textContent: "PENDING" },
+    "order-status-badge": { textContent: "Awaiting Payment" },
+    "verify-status-text": { textContent: "" },
+    "verify-status-icon": { className: "" },
+    "payment-heading": { textContent: "Complete Payment" },
+    "payment-amount-label": { textContent: "Total Due (USD)" },
+    "qr-section": {
+      classList: { add() {} },
+      remove() {
+        qrRemoved = true;
+      },
+    },
+    "check-status-btn": {
+      disabled: false,
+      classList: { add() {} },
+      remove() {
+        btnRemoved = true;
+      },
+    },
+  };
+
+  const sandbox = {
+    window: {},
+    encodeURIComponent,
+    document: { getElementById: (id) => elements[id] || null },
+    fetch: async () => {
+      fetchCount++;
+      return {
+        ok: true,
+        json: async () => ({
+          success: true,
+          paid: false,
+          outcome: "PENDING",
+          paymentStatus: "PENDING",
+          orderStatus: "Cancelled",
+        }),
+      };
+    },
+    setInterval: () => 42,
+    clearInterval: (id) => {
+      clearedTimerId = id;
+    },
+  };
+
+  vm.runInNewContext(openScriptMatch[1], sandbox);
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.equal(fetchCount, 1);
+  assert.equal(clearedTimerId, 42, "Poll timer must be cleared when page learns of cancellation");
+  assert.equal(qrRemoved, true, "QR section must be removed when page learns of cancellation");
+  assert.equal(btnRemoved, true, "Check status button must be removed when page learns of cancellation");
+  assert.equal(elements["payment-heading"].textContent, "Order Cancelled");
+  assert.equal(elements["payment-amount-label"].textContent, "Order Total (USD)");
+  assert.ok(elements["verify-status-text"].textContent.includes("Do not pay"));
+  assert.ok(elements["verify-status-icon"].className.includes("fa-ban"));
+
+  // Manual retry after cancellation must not poll again
+  await sandbox.window.checkPaymentStatus(true);
+  assert.equal(fetchCount, 1);
 });

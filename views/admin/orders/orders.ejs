@@ -281,6 +281,8 @@
                         <form action="/admin/orders/<%= order.id %>/status" method="POST" onsubmit="return confirmAction(event, 'Approve Order?')">
                             <input type="hidden" name="_method" value="PATCH">
                             <input type="hidden" name="status" value="Completed">
+                            <input type="hidden" name="expected_status" value="<%= order.status %>">
+                            <input type="hidden" name="expected_payment_status" value="<%= order.payment_status || 'UNPAID' %>">
                             <button type="submit" class="px-3 py-1.5 bg-green-600 text-white hover:bg-green-700 rounded-lg text-xs font-bold transition shadow-sm">
                                 Approve
                             </button>
@@ -289,6 +291,8 @@
                         <form action="/admin/orders/<%= order.id %>/status" method="POST" onsubmit="return doubleCancelConfirm(event)">
                             <input type="hidden" name="_method" value="PATCH">
                             <input type="hidden" name="status" value="Cancelled">
+                            <input type="hidden" name="expected_status" value="<%= order.status %>">
+                            <input type="hidden" name="expected_payment_status" value="<%= order.payment_status || 'UNPAID' %>">
                             <button type="submit" class="px-3 py-1.5 bg-white border border-red-200 text-red-500 hover:bg-red-50 rounded-lg text-xs font-bold transition shadow-sm">
                                 Cancel
                             </button>

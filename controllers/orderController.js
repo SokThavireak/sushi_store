@@ -1,5 +1,8 @@
 import { logAuditEvent } from "../middleware/security.js";
-import { validateStaffOrderMutation } from "../services/paymentWorkflow.js";
+import {
+  updateStaffOrderStatusAtomically,
+  validateStaffOrderMutation,
+} from "../services/paymentWorkflow.js";
 
 // POST: Process staff counter checkout for Cash or QR (preserves staff counter workflow, blocks online shortcuts)
 export const processStaffCheckout = async (req, res) => {
@@ -46,5 +49,127 @@ export const processStaffCheckout = async (req, res) => {
   } catch (err) {
     console.error("Checkout Error:", err);
     return res.status(500).json({ error: "Server Error" });
+  }
+};
+
+// PATCH /api/admin/orders/:id/status
+export const updateAdminOrderStatusApi = async (req, res) => {
+  try {
+    const db = req.pool;
+    const result = await updateStaffOrderStatusAtomically({
+      pool: db,
+      orderId: req.params.id,
+      nextStatus: req.body.status,
+      expectedStatus: req.body.expected_status,
+      expectedPaymentStatus: req.body.expected_payment_status,
+    });
+    if (!result.ok) {
+      return res.status(result.statusCode).json({
+        error: result.error,
+        ...(result.code ? { code: result.code } : {}),
+      });
+    }
+    await logAuditEvent(db, {
+      userId: req.user?.id,
+      role: req.user?.role,
+      action: "UPDATE_ORDER_STATUS",
+      targetType: "ORDER",
+      targetId: req.params.id,
+      details: { newStatus: req.body.status },
+      ip: req.ip,
+    });
+    return res.json({
+      success: true,
+      message: `Order status updated to ${req.body.status}`,
+      order: result.order,
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+};
+
+// POST /api/admin/orders/handle-request/:id
+export const handleAdminOrderRequestApi = async (req, res) => {
+  const { action } = req.body || {};
+  let newStatus = "";
+  let expectedStatus = "";
+  if (action === "approve_cancel") { newStatus = "Cancelled"; expectedStatus = "Cancel Requested"; }
+  if (action === "reject_cancel") { newStatus = "Pending"; expectedStatus = "Cancel Requested"; }
+  if (action === "approve_refund") { newStatus = "Refunded"; expectedStatus = "Refund Requested"; }
+  if (action === "reject_refund") { newStatus = "Completed"; expectedStatus = "Refund Requested"; }
+  if (!newStatus) {
+    return res.status(400).json({ error: "Invalid order request action" });
+  }
+  try {
+    const db = req.pool;
+    const result = await updateStaffOrderStatusAtomically({
+      pool: db,
+      orderId: req.params.id,
+      nextStatus: newStatus,
+      expectedStatus,
+      expectedPaymentStatus: req.body.expected_payment_status,
+    });
+    if (!result.ok) {
+      return res.status(result.statusCode).json({
+        error: result.error,
+        ...(result.code ? { code: result.code } : {}),
+      });
+    }
+    await logAuditEvent(db, {
+      userId: req.user?.id,
+      role: req.user?.role,
+      action: `HANDLE_REQUEST_${action.toUpperCase()}`,
+      targetType: "ORDER",
+      targetId: req.params.id,
+      details: { newStatus },
+      ip: req.ip,
+    });
+    return res.json({
+      success: true,
+      message: `Request handled successfully: ${newStatus}`,
+      order: result.order,
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+};
+
+// PUT /api/admin/orders/update/:id
+export const updateAdminOrderDetailsApi = async (req, res) => {
+  try {
+    const db = req.pool;
+    const result = await updateStaffOrderStatusAtomically({
+      pool: db,
+      orderId: req.params.id,
+      nextStatus: req.body.status,
+      nextPaymentMethod: req.body.payment_method,
+      pickupLocation: req.body.pickup_location,
+      tableNumber: req.body.table_number,
+      expectedStatus: req.body.expected_status,
+      expectedPaymentStatus: req.body.expected_payment_status,
+      includeDetails: true,
+    });
+    if (!result.ok) {
+      return res.status(result.statusCode).json({
+        error: result.error,
+        ...(result.code ? { code: result.code } : {}),
+      });
+    }
+    await logAuditEvent(db, {
+      userId: req.user?.id,
+      role: req.user?.role,
+      action: "UPDATE_ORDER_DETAILS",
+      targetType: "ORDER",
+      targetId: req.params.id,
+      details: { status: req.body.status, method: req.body.payment_method, table: req.body.table_number },
+      ip: req.ip,
+    });
+    return res.json({
+      success: true,
+      message: "Order updated successfully",
+      order: result.order,
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
   }
 };
