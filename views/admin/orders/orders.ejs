@@ -177,7 +177,11 @@
                 
                 <td class="p-4 flex justify-end gap-2 items-center">
                     
-                    <% if (order.status !== 'Completed' && order.status !== 'Cancelled' && order.status !== 'Refunded') { %>
+                    <% if (order.order_channel === 'online') { %>
+                        <span class="px-2.5 py-1 bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 rounded text-[11px] font-bold">
+                            Online · Verified Paid
+                        </span>
+                    <% } else if (order.status !== 'Completed' && order.status !== 'Cancelled' && order.status !== 'Refunded') { %>
                         <button type="button" onclick="checkoutOrder('<%= order.id %>', '<%= order.total_price %>')" 
                                 class="px-3 py-1.5 bg-emerald-500 hover:bg-emerald-600 text-white rounded-lg text-xs font-bold transition shadow-sm flex items-center gap-1">
                             <i class="fa-solid fa-cash-register"></i> Pay

@@ -19,9 +19,15 @@ import adminController from "./controllers/adminController.js";
 import managerController from "./controllers/managerController.js";
 
 import crypto from "crypto";
-import { secureHeaders, paymentRateLimiter, logAuditEvent } from "./middleware/security.js";
-import { checkAuthenticated, checkRole, canAccessOrder } from "./middleware/auth.js";
-import { renderPaymentPage } from "./controllers/paymentController.js";
+import { secureHeaders, paymentRateLimiter } from "./middleware/security.js";
+import { checkAuthenticated, checkRole } from "./middleware/auth.js";
+import {
+  renderPaymentPage,
+  rejectDirectPaymentConfirm,
+  getOrderPaymentStatus,
+  verifyOrderPayment,
+  handleAbaCallback,
+} from "./controllers/paymentController.js";
 import { processStaffCheckout } from "./controllers/orderController.js";
 
 env.config();
@@ -114,49 +120,12 @@ app.post(
   processStaffCheckout
 );
 
-// PAYMENT ROUTES (DEMO MODE & PRODUCTION)
+// PAYMENT ROUTES (VERIFIED ABA PAYWAY KHQR)
 app.get("/payment/:id", checkAuthenticated, renderPaymentPage);
-
-// Secure payment confirmation route
-app.post("/payment/confirm/:id", checkAuthenticated, paymentRateLimiter, async (req, res) => {
-  try {
-    const orderId = req.params.id;
-    const pool = req.pool;
-
-    const orderRes = await pool.query("SELECT * FROM orders WHERE id = $1", [orderId]);
-    if (orderRes.rows.length === 0) {
-      return res.status(404).json({ error: "Order not found" });
-    }
-    const order = orderRes.rows[0];
-
-    // Authorization: Verify user is staff or the customer who placed the order
-    if (!canAccessOrder(req.user, order)) {
-      return res.status(403).json({ error: "Access Denied: You do not own this order." });
-    }
-
-    if (order.status === "Completed") {
-      return res.json({ success: true, message: "Payment already confirmed" });
-    }
-
-    // Mark order as completed and payment method as QR
-    await pool.query("UPDATE orders SET status = 'Completed', payment_method = 'QR' WHERE id = $1", [orderId]);
-
-    await logAuditEvent(pool, {
-      userId: req.user.id,
-      role: req.user.role,
-      action: "CONFIRM_PAYMENT",
-      targetType: "ORDER",
-      targetId: orderId,
-      details: { previousStatus: order.status, total: order.total_price },
-      ip: req.ip
-    });
-
-    res.json({ success: true, message: "Payment confirmed" });
-  } catch (err) {
-    console.error("Payment confirmation error:", err);
-    res.status(500).json({ error: "Error confirming payment" });
-  }
-});
+app.post("/payment/confirm/:id", checkAuthenticated, paymentRateLimiter, rejectDirectPaymentConfirm);
+app.get("/api/payments/orders/:id/status", checkAuthenticated, getOrderPaymentStatus);
+app.post("/api/payments/orders/:id/verify", checkAuthenticated, paymentRateLimiter, verifyOrderPayment);
+app.post("/api/payments/aba/callback", paymentRateLimiter, handleAbaCallback);
 
 // Register Routers
 

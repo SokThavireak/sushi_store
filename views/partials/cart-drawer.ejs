@@ -36,8 +36,12 @@
                 <i class="fa-solid fa-paper-plane mr-2"></i> Confirm Order
             </button>
         <% } else { %>
+            <p class="text-[11px] text-gray-500 dark:text-gray-400 mb-3 flex items-center gap-1.5">
+                <i class="fa-solid fa-qrcode text-orange-500"></i>
+                <span>Online checkout uses ABA PayWay KHQR (USD) only.</span>
+            </p>
             <a id="checkout-btn" href="/checkout" class="w-full bg-orange-500 hover:bg-orange-600 text-white font-bold py-4 rounded-full flex items-center justify-center shadow-lg transition-all pointer-events-none opacity-50">
-                Proceed to Checkout
+                Proceed to ABA KHQR Checkout
             </a>
         <% } %>
     </div>
@@ -63,6 +67,7 @@
             window.fetchCart();
         }
     };
+    window.toggleCartDrawer = window.toggleCart;
 
     // 2. Attach fetchCart globally
     window.fetchCart = async function() {
@@ -282,16 +287,22 @@
 
             const res = await fetch('/api/orders', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ table_number: tableNumber }) 
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Accept': 'application/json'
+                },
+                body: JSON.stringify({ table_number: tableNumber, payment_method: 'Cash' }) 
             });
-            
-            if (res.redirected) {
+
+            const data = await res.json().catch(() => ({}));
+            if (res.ok && (data.orderId || data.success)) {
+                window.location.href = data.redirectUrl || '/admin/orders';
+            } else if (res.redirected) {
                 window.location.href = res.url;
             } else {
                 Swal.fire({
                     title: 'Order Failed',
-                    text: 'Something went wrong while submitting the order.',
+                    text: data.error || 'Something went wrong while submitting the order.',
                     icon: 'error',
                     confirmButtonColor: '#4f46e5',
                     customClass: { popup: 'rounded-2xl shadow-xl font-sans' }

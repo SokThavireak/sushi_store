@@ -1,64 +1,166 @@
-<div class="max-w-4xl mx-auto px-6 mt-36 mb-20">
-    <h1 class="text-3xl font-bold mb-8 text-gray-900 dark:text-white">Checkout (Pick-up)</h1>
+<div class="max-w-4xl mx-auto px-6 pt-32 pb-20 text-sand">
+  <div class="mb-10">
+    <span class="text-[10px] uppercase tracking-[0.28em] text-gold font-sans block mb-2">
+      Online Pick-up Checkout · ABA PayWay KHQR
+    </span>
+    <h1 class="font-serif text-3xl sm:text-5xl uppercase tracking-[0.08em] text-[#F5F5F0] font-light">
+      Confirm Online Order
+    </h1>
+  </div>
 
-    <div class="grid grid-cols-1 md:grid-cols-3 gap-8">
-        <div class="md:col-span-2 space-y-8">
-            <form action="/api/orders" method="POST" id="checkout-form" onsubmit="disableButton()">
-                
-                <div class="bg-white dark:bg-gray-800 p-6 rounded-2xl shadow-sm border border-gray-100 dark:border-gray-700 mb-6">
-                    <h2 class="text-xl font-bold mb-4 flex items-center gap-2 text-gray-900 dark:text-white">
-                        <i class="fa-solid fa-store text-orange-500"></i> Select Store
-                    </h2>
-                    
-                    <div class="space-y-3">
-                        <% if (locations.length > 0) { %>
-                            <% locations.forEach(loc => { %>
-                            <label class="flex items-center p-4 border rounded-xl cursor-pointer hover:bg-orange-50 dark:hover:bg-gray-700 transition border-gray-200 dark:border-gray-600 has-[:checked]:border-orange-500 has-[:checked]:bg-orange-50 dark:has-[:checked]:bg-gray-700">
-                                <input type="radio" name="pickup_location" value="<%= loc.name %>" required class="w-5 h-5 text-orange-500 focus:ring-orange-500">
-                                <div class="ml-4">
-                                    <span class="block font-bold text-gray-900 dark:text-white"><%= loc.name %></span>
-                                    <span class="block text-sm text-gray-500 dark:text-gray-400"><%= loc.address %></span>
-                                </div>
-                            </label>
-                            <% }) %>
-                        <% } else { %>
-                            <p class="text-red-500">No stores available. Please contact admin.</p>
-                        <% } %>
-                    </div>
-                </div>
-
-                <button type="submit" id="confirm-btn" class="w-full mt-8 bg-orange-500 text-white py-4 rounded-full font-bold text-lg hover:bg-orange-600 shadow-lg transition transform hover:-translate-y-1">
-                    Confirm Order
-                </button>
-            </form>
-        </div>
-
-        <div class="md:col-span-1">
-            <div class="bg-gray-50 dark:bg-gray-800 p-6 rounded-2xl sticky top-24 border border-gray-100 dark:border-gray-700">
-                <h3 class="font-bold text-lg mb-4 text-gray-900 dark:text-white">Order Summary</h3>
-                <div class="space-y-3 mb-4 max-h-60 overflow-y-auto">
-                    <% let total = 0; %>
-                    <% cart.forEach(item => { total += (item.price * item.quantity); %>
-                        <div class="flex justify-between text-sm text-gray-700 dark:text-gray-300">
-                            <span><%= item.quantity %>x <%= item.name %></span>
-                            <span class="font-medium"><%= item.price * item.quantity %> $</span>
-                        </div>
-                    <% }) %>
-                </div>
-                <div class="border-t border-gray-200 dark:border-gray-600 pt-4 flex justify-between font-bold text-xl text-gray-900 dark:text-white">
-                    <span>Total</span>
-                    <span class="text-orange-600 dark:text-orange-400"><%= total %> $</span>
-                </div>
-            </div>
-        </div>
+  <div id="checkout-error-banner" class="hidden mb-6 p-4 border border-crimson bg-crimson/15 text-sand text-sm flex items-start gap-3">
+    <i class="fa-solid fa-circle-exclamation text-crimson mt-0.5"></i>
+    <div>
+      <p class="font-semibold uppercase tracking-wider text-xs text-white mb-1">Checkout Unavailable</p>
+      <p id="checkout-error-text" class="text-xs text-sand/90"></p>
     </div>
+  </div>
+
+  <div class="grid grid-cols-1 md:grid-cols-3 gap-8">
+    <div class="md:col-span-2 space-y-6">
+      <form id="checkout-form" class="space-y-6">
+        <input type="hidden" name="payment_method" value="ABA_KHQR" />
+
+        <div class="bg-[#12141A] p-6 border border-white/10">
+          <h2 class="font-serif text-xl uppercase tracking-[0.08em] mb-4 flex items-center gap-3 text-white">
+            <i class="fa-solid fa-store text-gold text-base"></i> Select Pick-up Store
+          </h2>
+
+          <div class="space-y-3">
+            <% if (locations.length > 0) { %>
+              <% locations.forEach((loc, idx) => { %>
+                <label class="flex items-center p-4 border border-white/10 cursor-pointer hover:border-gold/50 transition has-[:checked]:border-gold has-[:checked]:bg-gold/5">
+                  <input type="radio" name="pickup_location" value="<%= loc.name %>" <%= idx === 0 ? 'checked' : '' %> required class="w-4 h-4 accent-[#C5A880]">
+                  <div class="ml-4">
+                    <span class="block font-semibold text-sm text-white"><%= loc.name %></span>
+                    <span class="block text-xs text-sand-muted"><%= loc.address %></span>
+                  </div>
+                </label>
+              <% }) %>
+            <% } else { %>
+              <p class="text-crimson text-sm">No open stores are currently available. Please try again later.</p>
+            <% } %>
+          </div>
+        </div>
+
+        <div class="bg-[#12141A] p-6 border border-gold/30">
+          <h2 class="font-serif text-xl uppercase tracking-[0.08em] mb-3 flex items-center gap-3 text-white">
+            <i class="fa-solid fa-qrcode text-gold text-base"></i> Payment Method
+          </h2>
+          <div class="flex items-center justify-between p-4 bg-[#181A22] border border-gold/40">
+            <div class="flex items-center gap-3">
+              <div class="w-10 h-10 bg-gold/15 border border-gold/40 flex items-center justify-center text-gold">
+                <i class="fa-solid fa-qrcode text-lg"></i>
+              </div>
+              <div>
+                <p class="text-sm font-semibold text-white">ABA PayWay KHQR (USD)</p>
+                <p class="text-xs text-sand-muted">Online orders are verified exclusively via ABA PayWay KHQR. Cash is only available at the store counter.</p>
+              </div>
+            </div>
+            <span class="text-[10px] uppercase tracking-[0.2em] text-gold border border-gold/40 px-2.5 py-1">Required</span>
+          </div>
+        </div>
+
+        <button type="submit" id="confirm-btn" <%= locations.length === 0 || cart.length === 0 ? 'disabled' : '' %> class="btn-haute-solid w-full py-4 disabled:opacity-50 disabled:cursor-not-allowed">
+          <span>Generate ABA PayWay KHQR</span>
+          <i class="fa-solid fa-arrow-right text-xs ml-2"></i>
+        </button>
+      </form>
+    </div>
+
+    <div class="md:col-span-1">
+      <div class="bg-[#12141A] p-6 sticky top-28 border border-white/10">
+        <h3 class="font-serif text-xl uppercase tracking-[0.08em] mb-4 text-white border-b border-white/10 pb-3">Order Summary</h3>
+        <div class="space-y-3 mb-5 max-h-64 overflow-y-auto">
+          <% let total = 0; %>
+          <% cart.forEach(item => { const lineTotal = Number(item.price) * Number(item.quantity); total += lineTotal; %>
+            <div class="flex justify-between text-xs text-sand-muted">
+              <span><%= item.quantity %>x <%= item.name %></span>
+              <span class="text-sand font-medium">$<%= lineTotal.toFixed(2) %></span>
+            </div>
+          <% }) %>
+        </div>
+        <div class="border-t border-white/10 pt-4 flex justify-between items-baseline">
+          <span class="text-xs uppercase tracking-[0.2em] text-sand-muted">Total (USD)</span>
+          <span class="font-serif text-2xl text-gold">$<%= total.toFixed(2) %></span>
+        </div>
+        <p class="text-[11px] text-sand-muted mt-4 leading-relaxed">
+          Your order enters kitchen preparation automatically once ABA PayWay verifies settlement.
+        </p>
+      </div>
+    </div>
+  </div>
 </div>
 
 <script>
-    function disableButton() {
-        const btn = document.getElementById('confirm-btn');
-        btn.innerText = "Processing...";
-        btn.disabled = true;
-        btn.classList.add('opacity-50', 'cursor-not-allowed');
+  (function () {
+    const form = document.getElementById('checkout-form');
+    const btn = document.getElementById('confirm-btn');
+    const errorBanner = document.getElementById('checkout-error-banner');
+    const errorText = document.getElementById('checkout-error-text');
+
+    // Stable per-page-load idempotency key prevents duplicate orders on retries/double-clicks
+    const idempotencyKey =
+      (window.crypto && typeof window.crypto.randomUUID === 'function')
+        ? window.crypto.randomUUID()
+        : 'chk-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10);
+
+    let submitting = false;
+
+    function showCheckoutError(msg) {
+      errorText.textContent = msg;
+      errorBanner.classList.remove('hidden');
+      if (typeof showToast === 'function') {
+        showToast(msg, 'error');
+      }
     }
+
+    form.addEventListener('submit', async function (e) {
+      e.preventDefault();
+      if (submitting) return;
+
+      const selectedLoc = form.querySelector('input[name="pickup_location"]:checked');
+      if (!selectedLoc) {
+        showCheckoutError('Please select a pick-up store.');
+        return;
+      }
+
+      submitting = true;
+      errorBanner.classList.add('hidden');
+      btn.disabled = true;
+      const originalHtml = btn.innerHTML;
+      btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> <span>Generating ABA KHQR...</span>';
+
+      try {
+        const res = await fetch('/api/orders', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Accept': 'application/json'
+          },
+          body: JSON.stringify({
+            pickup_location: selectedLoc.value,
+            payment_method: 'ABA_KHQR',
+            idempotency_key: idempotencyKey
+          })
+        });
+
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.paymentUrl) {
+          window.location.href = data.paymentUrl;
+          return;
+        }
+
+        showCheckoutError(data.error || 'ABA PayWay KHQR is temporarily unavailable. Your cart has been preserved.');
+        submitting = false;
+        btn.disabled = false;
+        btn.innerHTML = originalHtml;
+      } catch (err) {
+        showCheckoutError('Unable to reach the server. Your cart has been preserved — please try again.');
+        submitting = false;
+        btn.disabled = false;
+        btn.innerHTML = originalHtml;
+      }
+    });
+  })();
 </script>

@@ -2,6 +2,7 @@ import express from "express";
 import pool from "../config/db.js";
 import crypto from "crypto";
 import { checkAuthenticated, checkRole, canAccessOrder } from "../middleware/auth.js";
+import { createOrderFromCart } from "../services/paymentWorkflow.js";
 
 const router = express.Router();
 
@@ -112,35 +113,28 @@ router.get("/api/checkout", checkAuthenticated, async (req, res) => {
 });
 
 router.post("/api/orders", checkAuthenticated, async (req, res) => {
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-    const cartRes = await client.query(`SELECT c.product_id, c.quantity, p.price FROM cart c JOIN products p ON c.product_id = p.id WHERE c.user_id = $1`, [req.user.id]);
-    if (cartRes.rows.length === 0) {
-      await client.query("ROLLBACK");
-      return res.status(400).json({ error: "Cart is empty" });
-    }
-    const total = cartRes.rows.reduce((sum, item) => sum + item.price * item.quantity, 0);
-    const paymentMethod = req.body.payment_method || 'QR';
-    let pickupLocation = req.body.pickup_location;
-    if (!pickupLocation && req.user.role === 'staff' && req.user.assigned_location_id) {
-      const locRes = await client.query('SELECT name FROM locations WHERE id = $1', [req.user.assigned_location_id]);
-      if (locRes.rows.length) pickupLocation = locRes.rows[0].name;
-    }
-    const orderRes = await client.query("INSERT INTO orders (user_id, total_price, payment_method, pickup_location, status, table_number) VALUES ($1, $2, $3, $4, 'Pending', $5) RETURNING id", [req.user.id, total, paymentMethod, pickupLocation, req.body.table_number]);
-    for (const item of cartRes.rows) {
-      await client.query("INSERT INTO order_items (order_id, product_id, quantity, price) VALUES ($1, $2, $3, $4)", [orderRes.rows[0].id, item.product_id, item.quantity, item.price]);
-    }
-    await client.query("DELETE FROM cart WHERE user_id = $1", [req.user.id]);
-    await client.query("COMMIT");
-
-    res.json({ message: "Order placed successfully", orderId: orderRes.rows[0].id, paymentMethod });
-  } catch (err) {
-    await client.query("ROLLBACK");
-    res.status(500).json({ error: "Error processing order" });
-  } finally {
-    client.release();
+  if (typeof req.user.id === "string" && req.user.id.startsWith("env-")) {
+    return res.status(403).json({ error: "Super Admins cannot place customer orders." });
   }
+
+  const result = await createOrderFromCart({
+    pool: req.pool || pool,
+    user: req.user,
+    body: req.body || {},
+    ip: req.ip,
+    ...(req.abaClient ? { abaClient: req.abaClient } : {}),
+  });
+
+  const wantsJson =
+    req.xhr ||
+    (req.headers.accept && req.headers.accept.includes("application/json")) ||
+    (req.headers["content-type"] && req.headers["content-type"].includes("application/json"));
+
+  if (!wantsJson && result.statusCode >= 200 && result.statusCode < 300 && result.payload?.paymentUrl) {
+    return res.redirect(result.payload.paymentUrl);
+  }
+
+  return res.status(result.statusCode).json(result.payload);
 });
 
 router.get("/api/orders", checkAuthenticated, async (req, res) => {
@@ -372,7 +366,12 @@ router.get("/api/payment/:id", checkAuthenticated, async (req, res) => {
     res.json({
       orderId: order.id,
       amount: parseFloat(order.total_price).toFixed(2),
-      status: order.status
+      currency: order.currency || "USD",
+      orderChannel: order.order_channel || "counter",
+      paymentMethod: order.payment_method,
+      paymentStatus: order.payment_status || "UNPAID",
+      status: order.status,
+      releasedToKitchenAt: order.released_to_kitchen_at || null
     });
   } catch (err) {
     res.status(500).json({ error: "Server error" });

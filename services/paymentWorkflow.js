@@ -1,0 +1,885 @@
+import crypto from "crypto";
+import {
+  DEFAULT_CURRENCY,
+  generateAbaKhqr,
+  checkAbaTransaction,
+  evaluateAbaCheckResponse,
+  generateTranId,
+  getAbaConfig,
+  normalizeAmount,
+} from "./abaPayment.js";
+import { logAuditEvent } from "../middleware/security.js";
+
+export const STAFF_ROLES = ["admin", "manager", "store_manager", "staff", "cashier"];
+export const ONLINE_PAYMENT_METHOD = "ABA_KHQR";
+
+/**
+ * SQL predicate that excludes unpaid / unreleased online orders from staff preparation queues.
+ */
+export const STAFF_VISIBLE_ORDER_SQL =
+  "NOT (o.order_channel = 'online' AND (o.payment_status IS DISTINCT FROM 'PAID' OR o.released_to_kitchen_at IS NULL))";
+
+export const STAFF_VISIBLE_ORDER_UNALIASED_SQL =
+  "NOT (order_channel = 'online' AND (payment_status IS DISTINCT FROM 'PAID' OR released_to_kitchen_at IS NULL))";
+
+// In-process locks to serialize concurrent checkout and verification calls on the same key
+const userCheckoutLocks = new Map();
+const orderVerifyLocks = new Map();
+
+async function withLock(lockMap, key, fn) {
+  const lockKey = String(key);
+  const previous = lockMap.get(lockKey) || Promise.resolve();
+  let release;
+  const current = new Promise((resolve) => {
+    release = resolve;
+  });
+  const chained = previous.then(() => current);
+  lockMap.set(lockKey, chained);
+
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (lockMap.get(lockKey) === chained) {
+      lockMap.delete(lockKey);
+    }
+  }
+}
+
+export function isStaffUser(user) {
+  return Boolean(user && STAFF_ROLES.includes(user.role));
+}
+
+export function isOnlineOrder(order) {
+  if (!order) return false;
+  return String(order.order_channel || "").toLowerCase() === "online";
+}
+
+export function isOrderPaidAndReleased(order) {
+  if (!order) return false;
+  return (
+    String(order.payment_status || "").toUpperCase() === "PAID" &&
+    Boolean(order.released_to_kitchen_at)
+  );
+}
+
+/**
+ * Validate whether staff/admin are allowed to mutate an order's payment or status.
+ * Prevents any staff/admin shortcut from marking an unpaid online order paid or releasing it.
+ */
+export function validateStaffOrderMutation(order, { nextStatus, nextPaymentMethod, isStaffCheckout = false } = {}) {
+  if (!order) {
+    return { allowed: false, statusCode: 404, error: "Order not found" };
+  }
+
+  if (isOnlineOrder(order)) {
+    if (isStaffCheckout) {
+      return {
+        allowed: false,
+        statusCode: 403,
+        error: "Online orders can only be settled via verified ABA PayWay KHQR.",
+      };
+    }
+
+    if (
+      nextPaymentMethod !== undefined &&
+      nextPaymentMethod !== null &&
+      String(nextPaymentMethod).trim() !== "" &&
+      String(nextPaymentMethod).trim().toUpperCase() !== ONLINE_PAYMENT_METHOD
+    ) {
+      return {
+        allowed: false,
+        statusCode: 403,
+        error: "Online order payment method must remain ABA_KHQR.",
+      };
+    }
+
+    if (!isOrderPaidAndReleased(order)) {
+      if (nextStatus !== undefined && nextStatus !== null && String(nextStatus) !== "Cancelled" && String(nextStatus) !== "Awaiting Payment") {
+        return {
+          allowed: false,
+          statusCode: 403,
+          error: "Unpaid online orders cannot be marked paid or released to preparation without verified ABA PayWay settlement.",
+        };
+      }
+    }
+  }
+
+  return { allowed: true };
+}
+
+/**
+ * Compute deterministic fingerprint for a customer online checkout attempt.
+ */
+export function computeCheckoutFingerprint({ userId, pickupLocation, cartItems, idempotencyKey }) {
+  const hash = crypto.createHash("sha256");
+  if (idempotencyKey && String(idempotencyKey).trim()) {
+    hash.update(`idem:${userId}:${String(idempotencyKey).trim()}`);
+    return hash.digest("hex");
+  }
+  const normalizedItems = [...cartItems]
+    .sort((a, b) => Number(a.product_id) - Number(b.product_id))
+    .map((item) => `${item.product_id}:${item.quantity}:${Number(item.price).toFixed(2)}`)
+    .join("|");
+  hash.update(`cart:${userId}:${pickupLocation || ""}:${normalizedItems}`);
+  return hash.digest("hex");
+}
+
+/**
+ * Normalize and validate client-submitted payment method for online checkout.
+ * Only ABA_KHQR (or omitted -> defaults to ABA_KHQR) is accepted online.
+ */
+export function validateOnlinePaymentMethod(rawMethod) {
+  if (rawMethod === undefined || rawMethod === null || String(rawMethod).trim() === "") {
+    return { valid: true, method: ONLINE_PAYMENT_METHOD };
+  }
+  const normalized = String(rawMethod).trim().toUpperCase();
+  if (normalized === "ABA_KHQR" || normalized === "ABAPAY_KHQR") {
+    return { valid: true, method: ONLINE_PAYMENT_METHOD };
+  }
+  return {
+    valid: false,
+    error: "Online orders only accept ABA PayWay KHQR. Cash and alternate payment methods are not permitted online.",
+  };
+}
+
+/**
+ * Format safe payment transaction object for client responses (never exposes API keys).
+ */
+export function serializePaymentForClient(tx) {
+  if (!tx) return null;
+  return {
+    tranId: tx.tran_id,
+    provider: tx.provider || "ABA_PAYWAY",
+    paymentOption: tx.payment_option || "abapay_khqr",
+    amount: Number(tx.amount).toFixed(2),
+    currency: tx.currency || DEFAULT_CURRENCY,
+    status: tx.status,
+    qrImage: tx.qr_image || null,
+    qrString: tx.qr_string || null,
+    abapayDeeplink: tx.abapay_deeplink || null,
+    appStore: tx.app_store || null,
+    playStore: tx.play_store || null,
+    expiresAt: tx.expires_at || null,
+    lastCheckedAt: tx.last_checked_at || null,
+    verifiedAt: tx.verified_at || null,
+  };
+}
+
+/**
+ * Create an order from the authenticated user's cart.
+ * - Customers -> Online ABA PayWay KHQR only (durable DB required, QR issued before cart cleared).
+ * - Staff -> Counter checkout preserved (Cash or counter QR).
+ */
+export async function createOrderFromCart({
+  pool,
+  user,
+  body = {},
+  ip = "unknown",
+  env = process.env,
+  abaClient = { generateAbaKhqr },
+  auditLogger = logAuditEvent,
+}) {
+  const staff = isStaffUser(user);
+
+  if (!staff) {
+    // 1. Validate payment method (ABA KHQR only online)
+    const methodCheck = validateOnlinePaymentMethod(body.payment_method);
+    if (!methodCheck.valid) {
+      return { statusCode: 400, payload: { error: methodCheck.error } };
+    }
+
+    // 2. Refuse non-durable fallback storage (never issue payable QR on mockDb)
+    if (!pool || pool.isMock || env.DEMO_MODE === "true") {
+      return {
+        statusCode: 503,
+        payload: {
+          error: "Online ABA PayWay KHQR checkout is temporarily unavailable. Your cart has been preserved.",
+          code: "DURABLE_STORAGE_REQUIRED",
+        },
+      };
+    }
+
+    // 3. Verify ABA PayWay credentials are configured before touching cart
+    const abaConfig = getAbaConfig(env);
+    if (!abaConfig.isConfigured) {
+      return {
+        statusCode: 503,
+        payload: {
+          error: "ABA PayWay KHQR is currently unavailable. Please try again later. Your cart has been preserved.",
+          code: "PAYMENT_PROVIDER_UNAVAILABLE",
+        },
+      };
+    }
+  }
+
+  return withLock(userCheckoutLocks, user.id, async () => {
+    const client = await pool.connect();
+    let inTransaction = false;
+    try {
+      await client.query("BEGIN");
+      inTransaction = true;
+
+      // Acquire per-user PostgreSQL advisory transaction lock (serializes parallel checkouts across processes)
+      const userIdHash = crypto.createHash("sha256").update(String(user.id)).digest().readInt32BE(0);
+      try {
+        await client.query("SELECT pg_advisory_xact_lock($1, $2)", [771200, userIdHash]);
+      } catch {
+        // Ignore if test double does not implement pg_advisory_xact_lock
+      }
+
+      if (!staff) {
+        const pickupLocation = String(body.pickup_location || "").trim();
+        const idempotencyKey = body.idempotency_key ? String(body.idempotency_key).trim() : "";
+
+        // Check existing pending order by idempotency key first (handles retries after cart was cleared)
+        if (idempotencyKey) {
+          const idemFingerprint = computeCheckoutFingerprint({
+            userId: user.id,
+            pickupLocation,
+            cartItems: [],
+            idempotencyKey,
+          });
+          const existingIdem = await client.query(
+            `SELECT o.*, pt.id AS tx_id, pt.tran_id, pt.provider, pt.payment_option, pt.amount AS tx_amount,
+                    pt.currency AS tx_currency, pt.status AS tx_status, pt.qr_image, pt.qr_string,
+                    pt.abapay_deeplink, pt.app_store, pt.play_store, pt.expires_at, pt.last_checked_at, pt.verified_at
+             FROM orders o
+             JOIN payment_transactions pt ON pt.order_id = o.id
+             WHERE o.user_id = $1 AND o.order_channel = 'online' AND o.checkout_fingerprint = $2
+               AND pt.status IN ('PENDING', 'APPROVED')
+             ORDER BY pt.id DESC
+             LIMIT 1`,
+            [user.id, idemFingerprint]
+          );
+
+          if (existingIdem.rows.length > 0) {
+            const row = existingIdem.rows[0];
+            await client.query("COMMIT");
+            inTransaction = false;
+            return {
+              statusCode: 200,
+              payload: {
+                success: true,
+                reused: true,
+                message: "Existing ABA PayWay KHQR order retrieved",
+                orderId: row.id,
+                orderChannel: "online",
+                paymentMethod: ONLINE_PAYMENT_METHOD,
+                paymentStatus: row.payment_status,
+                orderStatus: row.status,
+                paymentUrl: `/payment/${row.id}`,
+                payment: serializePaymentForClient({
+                  tran_id: row.tran_id,
+                  provider: row.provider,
+                  payment_option: row.payment_option,
+                  amount: row.tx_amount,
+                  currency: row.tx_currency,
+                  status: row.tx_status,
+                  qr_image: row.qr_image,
+                  qr_string: row.qr_string,
+                  abapay_deeplink: row.abapay_deeplink,
+                  app_store: row.app_store,
+                  play_store: row.play_store,
+                  expires_at: row.expires_at,
+                  last_checked_at: row.last_checked_at,
+                  verified_at: row.verified_at,
+                }),
+              },
+            };
+          }
+        }
+
+        if (!pickupLocation) {
+          await client.query("ROLLBACK");
+          inTransaction = false;
+          return { statusCode: 400, payload: { error: "Please select a pickup location." } };
+        }
+
+        const cartRes = await client.query(
+          `SELECT c.product_id, c.quantity, p.name, p.price
+           FROM cart c
+           JOIN products p ON c.product_id = p.id
+           WHERE c.user_id = $1
+           ORDER BY c.id ASC`,
+          [user.id]
+        );
+
+        if (cartRes.rows.length === 0) {
+          await client.query("ROLLBACK");
+          inTransaction = false;
+          return { statusCode: 400, payload: { error: "Cart is empty" } };
+        }
+
+        const rawTotal = cartRes.rows.reduce(
+          (sum, item) => sum + Number(item.price) * Number(item.quantity),
+          0
+        );
+        const normalizedTotal = normalizeAmount(rawTotal);
+        const fingerprint = computeCheckoutFingerprint({
+          userId: user.id,
+          pickupLocation,
+          cartItems: cartRes.rows,
+          idempotencyKey,
+        });
+
+        // Prevent duplicate order/QR creation on repeated checkout of the exact same cart
+        const existingSameCart = await client.query(
+          `SELECT o.*, pt.id AS tx_id, pt.tran_id, pt.provider, pt.payment_option, pt.amount AS tx_amount,
+                  pt.currency AS tx_currency, pt.status AS tx_status, pt.qr_image, pt.qr_string,
+                  pt.abapay_deeplink, pt.app_store, pt.play_store, pt.expires_at, pt.last_checked_at, pt.verified_at
+           FROM orders o
+           JOIN payment_transactions pt ON pt.order_id = o.id
+           WHERE o.user_id = $1 AND o.order_channel = 'online' AND o.checkout_fingerprint = $2
+             AND o.payment_status = 'PENDING' AND pt.status = 'PENDING'
+             AND (pt.expires_at IS NULL OR pt.expires_at > NOW())
+           ORDER BY pt.id DESC
+           LIMIT 1`,
+          [user.id, fingerprint]
+        );
+
+        if (existingSameCart.rows.length > 0) {
+          const row = existingSameCart.rows[0];
+          await client.query("DELETE FROM cart WHERE user_id = $1", [user.id]);
+          await client.query("COMMIT");
+          inTransaction = false;
+          return {
+            statusCode: 200,
+            payload: {
+              success: true,
+              reused: true,
+              message: "Existing ABA PayWay KHQR order retrieved",
+              orderId: row.id,
+              orderChannel: "online",
+              paymentMethod: ONLINE_PAYMENT_METHOD,
+              paymentStatus: row.payment_status,
+              orderStatus: row.status,
+              paymentUrl: `/payment/${row.id}`,
+              payment: serializePaymentForClient({
+                tran_id: row.tran_id,
+                provider: row.provider,
+                payment_option: row.payment_option,
+                amount: row.tx_amount,
+                currency: row.tx_currency,
+                status: row.tx_status,
+                qr_image: row.qr_image,
+                qr_string: row.qr_string,
+                abapay_deeplink: row.abapay_deeplink,
+                app_store: row.app_store,
+                play_store: row.play_store,
+                expires_at: row.expires_at,
+                last_checked_at: row.last_checked_at,
+                verified_at: row.verified_at,
+              }),
+            },
+          };
+        }
+
+        // Insert unpaid online order (excluded from staff queue until verified PAID)
+        const orderRes = await client.query(
+          `INSERT INTO orders (
+             user_id, total_price, payment_method, pickup_location, status, table_number,
+             order_channel, payment_status, currency, released_to_kitchen_at, checkout_fingerprint
+           )
+           VALUES ($1, $2, $3, $4, 'Awaiting Payment', NULL, 'online', 'PENDING', 'USD', NULL, $5)
+           RETURNING id, total_price, status, payment_status, order_channel, currency`,
+          [user.id, normalizedTotal.numeric, ONLINE_PAYMENT_METHOD, pickupLocation, fingerprint]
+        );
+
+        const order = orderRes.rows[0];
+        for (const item of cartRes.rows) {
+          await client.query(
+            "INSERT INTO order_items (order_id, product_id, quantity, price) VALUES ($1, $2, $3, $4)",
+            [order.id, item.product_id, item.quantity, item.price]
+          );
+        }
+
+        const tranId = generateTranId(order.id);
+        let qrResult;
+        try {
+          qrResult = await abaClient.generateAbaKhqr(
+            {
+              tranId,
+              amount: normalizedTotal.formatted,
+              currency: DEFAULT_CURRENCY,
+              items: cartRes.rows,
+              customer: {
+                email: user.email || "",
+              },
+            },
+            { env }
+          );
+        } catch (providerErr) {
+          // Provider failed BEFORE QR issuance -> rollback order & preserve cart!
+          await client.query("ROLLBACK");
+          inTransaction = false;
+          console.error(
+            `[ABA_QR_ISSUE_FAILED] orderId=${order.id} code=${providerErr.code || "UNKNOWN"}`
+          );
+          return {
+            statusCode: 503,
+            payload: {
+              error:
+                "ABA PayWay KHQR is temporarily unavailable. Your cart has been preserved — please try again shortly.",
+              code: providerErr.code || "PAYMENT_PROVIDER_UNAVAILABLE",
+            },
+          };
+        }
+
+        const txInsert = await client.query(
+          `INSERT INTO payment_transactions (
+             order_id, provider, payment_option, tran_id, merchant_id, amount, currency,
+             status, provider_status_code, qr_string, qr_image, abapay_deeplink,
+             app_store, play_store, expires_at
+           )
+           VALUES ($1, 'ABA_PAYWAY', 'abapay_khqr', $2, $3, $4, 'USD', 'PENDING', $5, $6, $7, $8, $9, $10, $11)
+           RETURNING *`,
+          [
+            order.id,
+            qrResult.tranId,
+            qrResult.merchantId,
+            normalizedTotal.numeric,
+            qrResult.providerStatusCode,
+            qrResult.qrString,
+            qrResult.qrImage,
+            qrResult.abapayDeeplink,
+            qrResult.appStore,
+            qrResult.playStore,
+            qrResult.expiresAt,
+          ]
+        );
+
+        // Only clear cart AFTER durable order + QR transaction are persisted
+        await client.query("DELETE FROM cart WHERE user_id = $1", [user.id]);
+        await client.query("COMMIT");
+        inTransaction = false;
+
+        await auditLogger(pool, {
+          userId: user.id,
+          role: user.role,
+          action: "CREATE_ONLINE_ABA_KHQR_ORDER",
+          targetType: "ORDER",
+          targetId: order.id,
+          details: {
+            tranId: qrResult.tranId,
+            amount: normalizedTotal.formatted,
+            currency: DEFAULT_CURRENCY,
+          },
+          ip,
+        });
+
+        return {
+          statusCode: 201,
+          payload: {
+            success: true,
+            message: "Order created. Please complete ABA PayWay KHQR payment.",
+            orderId: order.id,
+            orderChannel: "online",
+            paymentMethod: ONLINE_PAYMENT_METHOD,
+            paymentStatus: "PENDING",
+            orderStatus: "Awaiting Payment",
+            paymentUrl: `/payment/${order.id}`,
+            payment: serializePaymentForClient(txInsert.rows[0]),
+          },
+        };
+      }
+
+      // --- STAFF COUNTER ORDER WORKFLOW (PRESERVED) ---
+      const cartRes = await client.query(
+        `SELECT c.product_id, c.quantity, p.price
+         FROM cart c
+         JOIN products p ON c.product_id = p.id
+         WHERE c.user_id = $1`,
+        [user.id]
+      );
+
+      if (cartRes.rows.length === 0) {
+        await client.query("ROLLBACK");
+        inTransaction = false;
+        return { statusCode: 400, payload: { error: "Cart is empty" } };
+      }
+
+      const rawTotal = cartRes.rows.reduce(
+        (sum, item) => sum + Number(item.price) * Number(item.quantity),
+        0
+      );
+      const normalizedTotal = normalizeAmount(rawTotal);
+      const staffMethod = body.payment_method === "QR" ? "QR" : "Cash";
+      let pickupLocation = body.pickup_location || null;
+
+      if (!pickupLocation && user.assigned_location_id) {
+        const locRes = await client.query("SELECT name FROM locations WHERE id = $1", [
+          user.assigned_location_id,
+        ]);
+        if (locRes.rows.length > 0) {
+          pickupLocation = locRes.rows[0].name;
+        }
+      }
+
+      const orderRes = await client.query(
+        `INSERT INTO orders (
+           user_id, total_price, payment_method, pickup_location, status, table_number,
+           order_channel, payment_status, currency, released_to_kitchen_at
+         )
+         VALUES ($1, $2, $3, $4, 'Pending', $5, 'counter', 'UNPAID', 'USD', NOW())
+         RETURNING id`,
+        [user.id, normalizedTotal.numeric, staffMethod, pickupLocation, body.table_number || null]
+      );
+
+      const orderId = orderRes.rows[0].id;
+      for (const item of cartRes.rows) {
+        await client.query(
+          "INSERT INTO order_items (order_id, product_id, quantity, price) VALUES ($1, $2, $3, $4)",
+          [orderId, item.product_id, item.quantity, item.price]
+        );
+      }
+
+      await client.query("DELETE FROM cart WHERE user_id = $1", [user.id]);
+      await client.query("COMMIT");
+      inTransaction = false;
+
+      return {
+        statusCode: 201,
+        payload: {
+          success: true,
+          message: "Order placed successfully",
+          orderId,
+          orderChannel: "counter",
+          paymentMethod: staffMethod,
+          redirectUrl: "/admin/orders",
+        },
+      };
+    } catch (err) {
+      if (inTransaction) {
+        try {
+          await client.query("ROLLBACK");
+        } catch {
+          // Ignore rollback error
+        }
+      }
+      console.error("[CREATE_ORDER_ERROR]", err.message);
+      return { statusCode: 500, payload: { error: "Error processing order" } };
+    } finally {
+      client.release();
+    }
+  });
+}
+
+/**
+ * Verify an online order's stored ABA PayWay transaction via server-side check-transaction-2.
+ * Atomically marks PAID and releases to kitchen ONCE upon verified APPROVED + exact amount + currency.
+ */
+export async function verifyOnlineOrderPayment({
+  pool,
+  orderId,
+  tranId = null,
+  actor = null,
+  ip = "unknown",
+  env = process.env,
+  abaClient = { checkAbaTransaction },
+  auditLogger = logAuditEvent,
+}) {
+  if (!pool || pool.isMock) {
+    return {
+      statusCode: 503,
+      payload: {
+        error: "Payment verification requires durable storage and is currently unavailable.",
+      },
+    };
+  }
+
+  return withLock(orderVerifyLocks, orderId, async () => {
+    // 1. Read order and active transaction outside provider call
+    const orderLookup = await pool.query("SELECT * FROM orders WHERE id = $1", [orderId]);
+    if (orderLookup.rows.length === 0) {
+      return { statusCode: 404, payload: { error: "Order not found" } };
+    }
+    const order = orderLookup.rows[0];
+
+    if (!isOnlineOrder(order)) {
+      return {
+        statusCode: 400,
+        payload: { error: "Only online ABA PayWay KHQR orders support online verification." },
+      };
+    }
+
+    const txLookup = tranId
+      ? await pool.query(
+          "SELECT * FROM payment_transactions WHERE order_id = $1 AND tran_id = $2 ORDER BY id DESC LIMIT 1",
+          [orderId, tranId]
+        )
+      : await pool.query(
+          "SELECT * FROM payment_transactions WHERE order_id = $1 ORDER BY id DESC LIMIT 1",
+          [orderId]
+        );
+
+    if (txLookup.rows.length === 0) {
+      return {
+        statusCode: 404,
+        payload: { error: "No ABA PayWay transaction reference found for this order." },
+      };
+    }
+
+    const tx = txLookup.rows[0];
+
+    // Idempotent short-circuit if already verified PAID and released
+    if (isOrderPaidAndReleased(order) && tx.status === "APPROVED") {
+      return {
+        statusCode: 200,
+        payload: {
+          success: true,
+          paid: true,
+          alreadySettled: true,
+          newlyReleased: false,
+          outcome: "APPROVED",
+          orderId: order.id,
+          paymentStatus: "PAID",
+          orderStatus: order.status,
+          releasedToKitchenAt: order.released_to_kitchen_at,
+          payment: serializePaymentForClient(tx),
+        },
+      };
+    }
+
+    // 2. Call ABA PayWay check-transaction-2 server-side
+    let providerBody;
+    try {
+      providerBody = await abaClient.checkAbaTransaction({ tranId: tx.tran_id }, { env });
+    } catch (providerErr) {
+      // Uncertain outcome / timeout: keep original reference PENDING and allow resume without re-paying
+      try {
+        await pool.query(
+          "UPDATE payment_transactions SET last_checked_at = NOW(), updated_at = NOW() WHERE id = $1",
+          [tx.id]
+        );
+      } catch {
+        // Ignore timestamp update failure
+      }
+      console.warn(
+        `[ABA_VERIFY_UNCERTAIN] orderId=${order.id} tranId=${tx.tran_id} code=${providerErr.code || "UNKNOWN"}`
+      );
+      return {
+        statusCode: 200,
+        payload: {
+          success: true,
+          paid: false,
+          uncertain: true,
+          outcome: "UNCERTAIN",
+          orderId: order.id,
+          paymentStatus: order.payment_status || "PENDING",
+          orderStatus: order.status,
+          message:
+            "Payment verification is temporarily delayed. Your payment reference is still pending — please wait while we resume checking without paying again.",
+          payment: serializePaymentForClient(tx),
+        },
+      };
+    }
+
+    // 3. Strictly evaluate provider response against stored transaction reference, amount, and currency
+    const evaluation = evaluateAbaCheckResponse(providerBody, tx);
+
+    // 4. Persist outcome atomically
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+
+      const lockedOrderRes = await client.query(
+        "SELECT * FROM orders WHERE id = $1 FOR UPDATE",
+        [order.id]
+      );
+      const lockedTxRes = await client.query(
+        "SELECT * FROM payment_transactions WHERE id = $1 FOR UPDATE",
+        [tx.id]
+      );
+
+      const lockedOrder = lockedOrderRes.rows[0];
+      const lockedTx = lockedTxRes.rows[0];
+
+      // Concurrent check may have already settled this order
+      if (isOrderPaidAndReleased(lockedOrder) && lockedTx.status === "APPROVED") {
+        await client.query("COMMIT");
+        return {
+          statusCode: 200,
+          payload: {
+            success: true,
+            paid: true,
+            alreadySettled: true,
+            newlyReleased: false,
+            outcome: "APPROVED",
+            orderId: lockedOrder.id,
+            paymentStatus: "PAID",
+            orderStatus: lockedOrder.status,
+            releasedToKitchenAt: lockedOrder.released_to_kitchen_at,
+            payment: serializePaymentForClient(lockedTx),
+          },
+        };
+      }
+
+      if (evaluation.verified && evaluation.outcome === "APPROVED") {
+        const txUpdateRes = await client.query(
+          `UPDATE payment_transactions
+           SET status = 'APPROVED',
+               provider_status_code = $1,
+               provider_payment_status = 'APPROVED',
+               apv = $2,
+               verified_at = NOW(),
+               last_checked_at = NOW(),
+               updated_at = NOW()
+           WHERE id = $3 AND status <> 'APPROVED'
+           RETURNING *`,
+          [evaluation.providerStatusCode, evaluation.apv, lockedTx.id]
+        );
+
+        const orderUpdateRes = await client.query(
+          `UPDATE orders
+           SET payment_status = 'PAID',
+               paid_at = COALESCE(paid_at, NOW()),
+               released_to_kitchen_at = COALESCE(released_to_kitchen_at, NOW()),
+               status = CASE WHEN status = 'Awaiting Payment' THEN 'Pending' ELSE status END
+           WHERE id = $1 AND payment_status <> 'PAID' AND released_to_kitchen_at IS NULL
+           RETURNING *`,
+          [lockedOrder.id]
+        );
+
+        await client.query("COMMIT");
+
+        const updatedOrder = orderUpdateRes.rows[0] || lockedOrder;
+        const updatedTx = txUpdateRes.rows[0] || lockedTx;
+        const newlyReleased = orderUpdateRes.rows.length > 0;
+
+        if (newlyReleased) {
+          await auditLogger(pool, {
+            userId: actor ? actor.id : lockedOrder.user_id,
+            role: actor ? actor.role : "system",
+            action: "ABA_KHQR_PAYMENT_VERIFIED",
+            targetType: "ORDER",
+            targetId: lockedOrder.id,
+            details: {
+              tranId: lockedTx.tran_id,
+              amount: Number(lockedTx.amount).toFixed(2),
+              currency: lockedTx.currency,
+              apv: evaluation.apv,
+            },
+            ip,
+          });
+        }
+
+        return {
+          statusCode: 200,
+          payload: {
+            success: true,
+            paid: true,
+            alreadySettled: !newlyReleased,
+            newlyReleased,
+            outcome: "APPROVED",
+            orderId: updatedOrder.id,
+            paymentStatus: updatedOrder.payment_status,
+            orderStatus: updatedOrder.status,
+            releasedToKitchenAt: updatedOrder.released_to_kitchen_at,
+            payment: serializePaymentForClient(updatedTx),
+          },
+        };
+      }
+
+      if (evaluation.outcome === "DECLINED" || evaluation.outcome === "EXPIRED") {
+        const nextTxRes = await client.query(
+          `UPDATE payment_transactions
+           SET status = $1,
+               provider_status_code = $2,
+               provider_payment_status = $3,
+               last_checked_at = NOW(),
+               updated_at = NOW()
+           WHERE id = $4 AND status <> 'APPROVED'
+           RETURNING *`,
+          [evaluation.outcome, evaluation.providerStatusCode, evaluation.providerPaymentStatus, lockedTx.id]
+        );
+
+        const nextOrderRes = await client.query(
+          `UPDATE orders
+           SET payment_status = $1
+           WHERE id = $2 AND payment_status <> 'PAID'
+           RETURNING *`,
+          [evaluation.outcome, lockedOrder.id]
+        );
+
+        await client.query("COMMIT");
+
+        const finalOrder = nextOrderRes.rows[0] || lockedOrder;
+        const finalTx = nextTxRes.rows[0] || lockedTx;
+
+        return {
+          statusCode: 200,
+          payload: {
+            success: true,
+            paid: false,
+            outcome: evaluation.outcome,
+            orderId: finalOrder.id,
+            paymentStatus: finalOrder.payment_status,
+            orderStatus: finalOrder.status,
+            message: evaluation.reason,
+            payment: serializePaymentForClient(finalTx),
+          },
+        };
+      }
+
+      // PENDING, MISMATCH, or UNCERTAIN -> keep original reference PENDING and order UNPAID
+      const updatedPendingTx = await client.query(
+        `UPDATE payment_transactions
+         SET provider_status_code = $1,
+             provider_payment_status = $2,
+             last_checked_at = NOW(),
+             updated_at = NOW()
+         WHERE id = $3
+         RETURNING *`,
+        [evaluation.providerStatusCode, evaluation.providerPaymentStatus, lockedTx.id]
+      );
+
+      await client.query("COMMIT");
+
+      if (evaluation.outcome === "MISMATCH") {
+        await auditLogger(pool, {
+          userId: actor ? actor.id : lockedOrder.user_id,
+          role: actor ? actor.role : "system",
+          action: "ABA_KHQR_VERIFICATION_MISMATCH",
+          targetType: "ORDER",
+          targetId: lockedOrder.id,
+          details: {
+            tranId: lockedTx.tran_id,
+            reason: evaluation.reason,
+          },
+          ip,
+        });
+      }
+
+      return {
+        statusCode: 200,
+        payload: {
+          success: true,
+          paid: false,
+          mismatch: evaluation.outcome === "MISMATCH",
+          uncertain: evaluation.outcome === "UNCERTAIN",
+          outcome: evaluation.outcome,
+          orderId: lockedOrder.id,
+          paymentStatus: lockedOrder.payment_status,
+          orderStatus: lockedOrder.status,
+          message: evaluation.reason,
+          payment: serializePaymentForClient(updatedPendingTx.rows[0] || lockedTx),
+        },
+      };
+    } catch (err) {
+      try {
+        await client.query("ROLLBACK");
+      } catch {
+        // Ignore rollback error
+      }
+      console.error("[ABA_VERIFY_DB_ERROR]", err.message);
+      return {
+        statusCode: 500,
+        payload: { error: "Unable to record payment verification right now." },
+      };
+    } finally {
+      client.release();
+    }
+  });
+}
