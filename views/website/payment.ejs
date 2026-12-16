@@ -1,4 +1,10 @@
-<div class="min-h-screen flex items-center justify-center px-4 pt-32 pb-20 bg-[#0B0C10] text-sand">
+<div
+  id="payment-page"
+  data-order-id="<%= orderId %>"
+  data-is-online="<%= isOnline ? 'true' : 'false' %>"
+  data-is-paid="<%= (order && order.payment_status === 'PAID') ? 'true' : 'false' %>"
+  class="min-h-screen flex items-center justify-center px-4 pt-32 pb-20 bg-[#0B0C10] text-sand"
+>
   <div class="w-full max-w-lg bg-[#12141A] p-6 sm:p-10 border border-white/10 shadow-2xl">
     
     <div class="text-center border-b border-white/10 pb-6 mb-6">
@@ -100,9 +106,10 @@
 
 <script>
   (function () {
-    const orderId = '<%= orderId %>';
-    const isOnline = <%= isOnline ? 'true' : 'false' %>;
-    let isPaid = <%= (order && order.payment_status === 'PAID') ? 'true' : 'false' %>;
+    const paymentRoot = document.getElementById('payment-page');
+    const orderId = paymentRoot ? (paymentRoot.dataset.orderId || '') : '';
+    const isOnline = paymentRoot ? paymentRoot.dataset.isOnline === 'true' : false;
+    let isPaid = paymentRoot ? paymentRoot.dataset.isPaid === 'true' : false;
     let pollTimer = null;
     let inFlight = false;
 
