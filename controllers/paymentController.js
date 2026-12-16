@@ -1,6 +1,7 @@
 import { canAccessOrder } from "../middleware/auth.js";
 import {
   isOnlineOrder,
+  isOrderPaidNeedingReconciliation,
   serializePaymentForClient,
   verifyOnlineOrderPayment,
 } from "../services/paymentWorkflow.js";
@@ -50,6 +51,7 @@ export const renderPaymentPage = async (req, res) => {
       order,
       payment,
       isOnline: isOnlineOrder(order),
+      needsReconciliation: isOrderPaidNeedingReconciliation(order),
     });
   } catch (err) {
     console.error("[PAYMENT_PAGE_ERROR]", err.message);
@@ -108,6 +110,7 @@ export const getOrderPaymentStatus = async (req, res) => {
       currency: order.currency || "USD",
       paid: String(order.payment_status || "").toUpperCase() === "PAID",
       releasedToKitchenAt: order.released_to_kitchen_at || null,
+      needsReconciliation: isOrderPaidNeedingReconciliation(order),
       payment,
     });
   } catch (err) {
@@ -189,6 +192,11 @@ export const handleAbaCallback = async (req, res) => {
       received: true,
       verified: Boolean(result.payload?.paid),
       outcome: result.payload?.outcome || "UNCERTAIN",
+      newlyReleased: Boolean(result.payload?.newlyReleased),
+      needsReconciliation: Boolean(result.payload?.needsReconciliation),
+      paymentStatus: result.payload?.paymentStatus || null,
+      orderStatus: result.payload?.orderStatus || null,
+      releasedToKitchenAt: result.payload?.releasedToKitchenAt || null,
     });
   } catch (err) {
     console.error("[ABA_CALLBACK_ERROR]", err.message);

@@ -1,8 +1,17 @@
+<%
+  const isPaidOrder = Boolean(order && String(order.payment_status || '').toUpperCase() === 'PAID');
+  const isCancelledOrRefunded = Boolean(order && (order.status === 'Cancelled' || order.status === 'Refunded'));
+  const isPaidReconciliation =
+    typeof needsReconciliation !== 'undefined'
+      ? Boolean(needsReconciliation)
+      : (isPaidOrder && isOnline && (!order.released_to_kitchen_at || isCancelledOrRefunded));
+%>
 <div
   id="payment-page"
   data-order-id="<%= orderId %>"
   data-is-online="<%= isOnline ? 'true' : 'false' %>"
-  data-is-paid="<%= (order && order.payment_status === 'PAID') ? 'true' : 'false' %>"
+  data-is-paid="<%= isPaidOrder ? 'true' : 'false' %>"
+  data-needs-reconciliation="<%= isPaidReconciliation ? 'true' : 'false' %>"
   class="min-h-screen flex items-center justify-center px-4 pt-32 pb-20 bg-[#0B0C10] text-sand"
 >
   <div class="w-full max-w-lg bg-[#12141A] p-6 sm:p-10 border border-white/10 shadow-2xl">
@@ -48,8 +57,12 @@
     <div id="verify-status-box" class="mb-6 p-4 bg-[#181A22] border border-white/10 text-xs text-sand-muted flex items-start gap-3">
       <i id="verify-status-icon" class="fa-solid fa-spinner fa-spin text-gold mt-0.5"></i>
       <span id="verify-status-text">
-        <% if (order && order.payment_status === 'PAID') { %>
+        <% if (isPaidReconciliation) { %>
+          Payment received and recorded by ABA PayWay, but this order was cancelled and was not released to the kitchen. Do not pay again — please contact staff for reconciliation.
+        <% } else if (isPaidOrder) { %>
           Payment verified by ABA PayWay. Your order has been released to the kitchen.
+        <% } else if (isCancelledOrRefunded) { %>
+          This order has been cancelled. Payment is no longer required.
         <% } else { %>
           Scan the KHQR code below with ABA Mobile or any KHQR banking app. Verification updates automatically.
         <% } %>
@@ -57,8 +70,8 @@
     </div>
 
     <!-- QR Code & ABA Mobile Deep Link -->
-    <% if (payment && (payment.qrImage || payment.qrString)) { %>
-      <div id="qr-section" class="<%= (order && order.payment_status === 'PAID') ? 'hidden' : '' %> text-center space-y-5">
+    <% if (!isPaidOrder && payment && (payment.qrImage || payment.qrString)) { %>
+      <div id="qr-section" class="text-center space-y-5">
         <% if (payment.qrImage) { %>
           <div class="inline-block bg-white p-4 border border-gold/40 shadow-lg">
             <img src="<%= payment.qrImage %>" alt="ABA PayWay KHQR Code" class="w-60 h-60 object-contain mx-auto" />
@@ -82,7 +95,7 @@
           </div>
         <% } %>
       </div>
-    <% } else if (!order || order.payment_status !== 'PAID') { %>
+    <% } else if (!isPaidOrder && !isCancelledOrRefunded) { %>
       <div class="p-5 border border-crimson/50 bg-crimson/10 text-xs text-sand mb-6">
         No active ABA PayWay KHQR code was found for this order. Please return to your orders or checkout.
       </div>
@@ -90,7 +103,7 @@
 
     <!-- Action Buttons -->
     <div class="mt-8 pt-6 border-t border-white/10 space-y-3">
-      <% if (!order || order.payment_status !== 'PAID') { %>
+      <% if (!isPaidOrder) { %>
         <button id="check-status-btn" type="button" onclick="checkPaymentStatus(true)" class="btn-haute w-full">
           <i class="fa-solid fa-rotate text-xs"></i>
           <span>Check Payment Status</span>
@@ -110,6 +123,7 @@
     const orderId = paymentRoot ? (paymentRoot.dataset.orderId || '') : '';
     const isOnline = paymentRoot ? paymentRoot.dataset.isOnline === 'true' : false;
     let isPaid = paymentRoot ? paymentRoot.dataset.isPaid === 'true' : false;
+    const initialNeedsReconciliation = paymentRoot ? paymentRoot.dataset.needsReconciliation === 'true' : false;
     let pollTimer = null;
     let inFlight = false;
 
@@ -152,15 +166,25 @@
           if (qrSection) qrSection.classList.add('hidden');
           if (checkBtn) checkBtn.classList.add('hidden');
 
+          const needsReconciliation = Boolean(data.needsReconciliation) || !data.releasedToKitchenAt;
           setVisualState(
-            'fa-solid fa-circle-check text-emerald-400 mt-0.5',
-            'Payment verified by ABA PayWay! Your order has been released to the kitchen.',
+            needsReconciliation
+              ? 'fa-solid fa-circle-info text-amber-400 mt-0.5'
+              : 'fa-solid fa-circle-check text-emerald-400 mt-0.5',
+            needsReconciliation
+              ? (data.message || 'Payment received and recorded by ABA PayWay, but this order was cancelled and was not released to the kitchen. Do not pay again — please contact staff for reconciliation.')
+              : 'Payment verified by ABA PayWay! Your order has been released to the kitchen.',
             data.paymentStatus || 'PAID',
             data.orderStatus || 'Pending'
           );
 
           if (typeof showToast === 'function') {
-            showToast('ABA PayWay payment verified!', 'success');
+            showToast(
+              needsReconciliation
+                ? 'Payment received for cancelled order — contact staff for reconciliation.'
+                : 'ABA PayWay payment verified!',
+              needsReconciliation ? 'warning' : 'success'
+            );
           }
           return;
         }
@@ -223,7 +247,9 @@
       checkPaymentStatus(false);
       pollTimer = setInterval(() => checkPaymentStatus(false), 4000);
     } else if (isPaid && statusIcon) {
-      statusIcon.className = 'fa-solid fa-circle-check text-emerald-400 mt-0.5';
+      statusIcon.className = initialNeedsReconciliation
+        ? 'fa-solid fa-circle-info text-amber-400 mt-0.5'
+        : 'fa-solid fa-circle-check text-emerald-400 mt-0.5';
     }
   })();
 </script>

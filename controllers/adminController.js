@@ -7,6 +7,7 @@ import { logAuditEvent } from "../middleware/security.js";
 import {
   STAFF_VISIBLE_ORDER_SQL,
   STAFF_VISIBLE_ORDER_UNALIASED_SQL,
+  fetchStaffOrdersAndReconciliation,
   validateStaffOrderMutation,
 } from "../services/paymentWorkflow.js";
 
@@ -80,25 +81,14 @@ app.get("/admin/reports", checkAuthenticated, checkRole(["manager", "admin", "st
 app.get("/admin/orders", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff", "cashier"]), async (req, res) => {
   try {
     const db = req.pool || pool;
-    let query = `SELECT o.*, u.email, l.address AS location_address FROM orders o LEFT JOIN users u ON o.user_id = u.id LEFT JOIN locations l ON o.pickup_location = l.name WHERE ${STAFF_VISIBLE_ORDER_SQL}`;
-    let params = [];
-    let paramIdx = 1;
-    if (req.query.status) {
-      query += ` AND o.status = $${paramIdx++}`;
-      params.push(req.query.status);
-    }
-    if (req.query.date) {
-      query += ` AND DATE(o.created_at) = $${paramIdx++}`;
-      params.push(req.query.date);
-    }
-    if (req.query.location) {
-      query += ` AND o.pickup_location = $${paramIdx++}`;
-      params.push(req.query.location);
-    }
-    query += ` ORDER BY CASE WHEN o.status LIKE '%Requested%' THEN 0 ELSE 1 END, o.created_at DESC`;
-    const result = await db.query(query, params);
-    const locResult = await db.query("SELECT * FROM locations ORDER BY name ASC");
-    res.render("admin/orders/orders", { title: "Order Management", orders: result.rows, query: req.query, locations: locResult.rows });
+    const { orders, reconciliationOrders, locations } = await fetchStaffOrdersAndReconciliation(db, req.query);
+    res.render("admin/orders/orders", {
+      title: "Order Management",
+      orders,
+      reconciliationOrders,
+      query: req.query,
+      locations,
+    });
   } catch (err) { res.status(500).send("Server Error"); }
 });
 
@@ -591,25 +581,8 @@ app.get("/api/admin/reports", checkAuthenticated, checkRole(["manager", "admin",
 app.get("/api/admin/orders", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff", "cashier"]), async (req, res) => {
   try {
     const db = req.pool || pool;
-    let query = `SELECT o.*, u.email, l.address AS location_address FROM orders o LEFT JOIN users u ON o.user_id = u.id LEFT JOIN locations l ON o.pickup_location = l.name WHERE ${STAFF_VISIBLE_ORDER_SQL}`;
-    let params = [];
-    let paramIdx = 1;
-    if (req.query.status) {
-      query += ` AND o.status = $${paramIdx++}`;
-      params.push(req.query.status);
-    }
-    if (req.query.date) {
-      query += ` AND DATE(o.created_at) = $${paramIdx++}`;
-      params.push(req.query.date);
-    }
-    if (req.query.location) {
-      query += ` AND o.pickup_location = $${paramIdx++}`;
-      params.push(req.query.location);
-    }
-    query += ` ORDER BY CASE WHEN o.status LIKE '%Requested%' THEN 0 ELSE 1 END, o.created_at DESC`;
-    const result = await db.query(query, params);
-    const locResult = await db.query("SELECT * FROM locations ORDER BY name ASC");
-    res.json({ orders: result.rows, locations: locResult.rows });
+    const { orders, reconciliationOrders, locations } = await fetchStaffOrdersAndReconciliation(db, req.query);
+    res.json({ orders, reconciliationOrders, locations });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 

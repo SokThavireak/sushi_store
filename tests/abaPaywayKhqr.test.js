@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
+import vm from "vm";
+import ejs from "ejs";
 
 import {
   DEFAULT_ABA_SANDBOX_BASE_URL,
@@ -15,9 +17,12 @@ import {
   createOrderFromCart,
   verifyOnlineOrderPayment,
   validateStaffOrderMutation,
+  fetchStaffOrdersAndReconciliation,
   STAFF_VISIBLE_ORDER_SQL,
+  STAFF_RECONCILIATION_ORDER_SQL,
 } from "../services/paymentWorkflow.js";
 import {
+  renderPaymentPage,
   rejectDirectPaymentConfirm,
   getOrderPaymentStatus,
   verifyOrderPayment,
@@ -138,10 +143,13 @@ function createIsolatedFixtureDb() {
         return { rows, rowCount: rows.length };
       }
 
-      // Locations by id
+      // Locations list / lookup
       if (upper.includes("SELECT NAME FROM LOCATIONS WHERE ID = $1")) {
         const rows = working.locations.filter((l) => String(l.id) === String(params[0]));
         return { rows, rowCount: rows.length };
+      }
+      if (upper.startsWith("SELECT * FROM LOCATIONS")) {
+        return { rows: [...working.locations], rowCount: working.locations.length };
       }
 
       // Existing online order by checkout_fingerprint + active payment_transactions
@@ -300,12 +308,22 @@ function createIsolatedFixtureDb() {
 
       // Select order by id (with or without FOR UPDATE)
       if (upper.startsWith("SELECT * FROM ORDERS WHERE ID = $1")) {
+        if (upper.includes("FOR UPDATE")) {
+          await acquireAdvisoryLock(`row:orders:${params[0]}`);
+          if (txSnapshot) {
+            txSnapshot = cloneState(state);
+            working = txSnapshot;
+          }
+        }
         const rows = working.orders.filter((o) => String(o.id) === String(params[0]));
         return { rows, rowCount: rows.length };
       }
 
       // Select payment_transactions by id (FOR UPDATE)
       if (upper.startsWith("SELECT * FROM PAYMENT_TRANSACTIONS WHERE ID = $1")) {
+        if (upper.includes("FOR UPDATE")) {
+          await acquireAdvisoryLock(`row:payment_transactions:${params[0]}`);
+        }
         const rows = working.payment_transactions.filter((t) => String(t.id) === String(params[0]));
         return { rows, rowCount: rows.length };
       }
@@ -371,21 +389,36 @@ function createIsolatedFixtureDb() {
         return { rows: [], rowCount: tx ? 1 : 0 };
       }
 
-      // Atomic order settle & single release
+      // Atomic order settle & single release (eligible orders) vs settle-without-release (cancelled/ineligible)
       if (upper.startsWith("UPDATE ORDERS SET PAYMENT_STATUS = 'PAID'")) {
-        const order = working.orders.find(
-          (o) =>
-            String(o.id) === String(params[0]) &&
-            o.payment_status !== "PAID" &&
-            o.released_to_kitchen_at === null
-        );
+        const isReleaseUpdate = upper.includes("RELEASED_TO_KITCHEN_AT = COALESCE");
+        const order = working.orders.find((o) => {
+          if (String(o.id) !== String(params[0])) return false;
+          if (o.payment_status === "PAID") return false;
+          if (isReleaseUpdate) {
+            if (o.released_to_kitchen_at !== null) return false;
+            if (o.status === "Cancelled" || o.status === "Refunded") return false;
+          }
+          return true;
+        });
         if (!order) return { rows: [], rowCount: 0 };
         order.payment_status = "PAID";
-        order.paid_at = new Date();
-        order.released_to_kitchen_at = new Date();
-        if (order.status === "Awaiting Payment") {
-          order.status = "Pending";
+        order.paid_at = order.paid_at || new Date();
+        if (isReleaseUpdate) {
+          order.released_to_kitchen_at = order.released_to_kitchen_at || new Date();
+          if (order.status === "Awaiting Payment") {
+            order.status = "Pending";
+          }
         }
+        return { rows: [order], rowCount: 1 };
+      }
+
+      // Update order status (e.g., cancellation during verification)
+      if (upper.startsWith("UPDATE ORDERS SET STATUS = $1 WHERE ID = $2")) {
+        const [nextStatus, orderId] = params;
+        const order = working.orders.find((o) => String(o.id) === String(orderId));
+        if (!order) return { rows: [], rowCount: 0 };
+        order.status = nextStatus;
         return { rows: [order], rowCount: 1 };
       }
 
@@ -414,6 +447,30 @@ function createIsolatedFixtureDb() {
       // Audit logs (no-op in fixture)
       if (upper.startsWith("INSERT INTO AUDIT_LOGS")) {
         return { rows: [], rowCount: 1 };
+      }
+
+      // Staff reconciliation query (paid online orders never released to kitchen)
+      if (upper.includes(STAFF_RECONCILIATION_ORDER_SQL.toUpperCase())) {
+        const rows = working.orders
+          .filter(
+            (o) => o.order_channel === "online" && o.payment_status === "PAID" && !o.released_to_kitchen_at
+          )
+          .map((o) => {
+            const approvedTx = working.payment_transactions
+              .filter((t) => t.order_id === o.id && t.status === "APPROVED")
+              .sort((a, b) => b.id - a.id)[0];
+            return {
+              ...o,
+              email: "guest@example.test",
+              location_address: "123 Sakura Blvd",
+              payment_tran_id: approvedTx ? approvedTx.tran_id : null,
+              payment_apv: approvedTx ? approvedTx.apv : null,
+              payment_verified_at: approvedTx ? approvedTx.verified_at : null,
+              payment_amount: approvedTx ? approvedTx.amount : null,
+              payment_currency: approvedTx ? approvedTx.currency : null,
+            };
+          });
+        return { rows, rowCount: rows.length };
       }
 
       // Staff visible orders queue query
@@ -466,6 +523,15 @@ function createMockRes() {
     },
     send(payload) {
       this.body = payload;
+      return this;
+    },
+    render(view, locals) {
+      this.view = view;
+      this.locals = locals;
+      return this;
+    },
+    redirect(url) {
+      this.redirectUrl = url;
       return this;
     },
   };
@@ -1057,4 +1123,298 @@ test("AC5: Verification timeout keeps original tran_id PENDING and resumes clean
   assert.equal(recovered.payload.newlyReleased, true);
   assert.equal(recovered.payload.payment.tranId, originalTranId);
   assert.equal(db.getState().payment_transactions.length, 1);
+});
+
+// ============================================================================
+// SUSHI-PAY-002: Cancellation During In-Flight Verification, Lock-Safe Release,
+// Concurrent Callback + Polling, Reconciliation Visibility & Customer Refresh
+// ============================================================================
+test("SUSHI-PAY-002 AC1: Cancellation during in-flight ABA verification records payment against original ref, preserves Cancelled, leaves release empty, surfaces reconciliation to staff, and shows payment received on customer refresh", async () => {
+  const db = createIsolatedFixtureDb();
+  const customer = { id: 10, email: "guest@example.test", role: "user" };
+  const auditEvents = [];
+  const auditLogger = async (_pool, evt) => auditEvents.push(evt);
+
+  let signalCheckStarted;
+  const checkStarted = new Promise((resolve) => {
+    signalCheckStarted = resolve;
+  });
+  let releaseCheck;
+  const checkGate = new Promise((resolve) => {
+    releaseCheck = resolve;
+  });
+
+  const abaClient = createStubAbaClient({
+    checkHandler: async ({ tranId }) => {
+      signalCheckStarted();
+      await checkGate;
+      return {
+        status: { code: "00", message: "Success.", tran_id: tranId },
+        data: {
+          original_amount: 10.0,
+          payment_amount: 10.0,
+          payment_currency: "USD",
+          payment_status: "APPROVED",
+          payment_status_code: 0,
+          apv: "APV_CANCEL_RACE_01",
+        },
+      };
+    },
+  });
+
+  const created = await createOrderFromCart({
+    pool: db,
+    user: customer,
+    body: { pickup_location: "Murakami Central" },
+    env: DUMMY_ENV,
+    abaClient,
+    auditLogger,
+  });
+  assert.equal(created.statusCode, 201);
+  const orderId = created.payload.orderId;
+  const originalTranId = created.payload.payment.tranId;
+
+  // Start ABA verification (pauses inside checkAbaTransaction before DB lock)
+  const verifyPromise = verifyOnlineOrderPayment({
+    pool: db,
+    orderId,
+    actor: customer,
+    env: DUMMY_ENV,
+    abaClient,
+    auditLogger,
+  });
+  await checkStarted;
+
+  // While verification is in flight, staff cancels the unpaid online order
+  const preCancelOrder = db.getState().orders.find((o) => o.id === orderId);
+  assert.equal(validateStaffOrderMutation(preCancelOrder, { nextStatus: "Cancelled" }).allowed, true);
+  await db.query("UPDATE orders SET status = $1 WHERE id = $2", ["Cancelled", orderId]);
+
+  // ABA now confirms payment for the original reference
+  releaseCheck();
+  const verifyResult = await verifyPromise;
+
+  // 1. Committed DB state: payment recorded against original ref, Cancelled preserved, kitchen release empty
+  assert.equal(db.getState().payment_transactions.length, 1);
+  const settledTx = db.getState().payment_transactions[0];
+  assert.equal(settledTx.tran_id, originalTranId);
+  assert.equal(settledTx.status, "APPROVED");
+  assert.equal(settledTx.apv, "APV_CANCEL_RACE_01");
+  assert.ok(settledTx.verified_at);
+
+  const settledOrder = db.getState().orders.find((o) => o.id === orderId);
+  assert.equal(settledOrder.payment_status, "PAID");
+  assert.ok(settledOrder.paid_at);
+  assert.equal(settledOrder.status, "Cancelled");
+  assert.equal(settledOrder.released_to_kitchen_at, null);
+
+  // 2. Verify response agrees with committed DB state
+  assert.equal(verifyResult.statusCode, 200);
+  assert.equal(verifyResult.payload.paid, true);
+  assert.equal(verifyResult.payload.newlyReleased, false);
+  assert.equal(verifyResult.payload.needsReconciliation, true);
+  assert.equal(verifyResult.payload.paymentStatus, "PAID");
+  assert.equal(verifyResult.payload.orderStatus, "Cancelled");
+  assert.equal(verifyResult.payload.releasedToKitchenAt, null);
+  assert.equal(verifyResult.payload.payment.tranId, originalTranId);
+  assert.equal(verifyResult.payload.payment.status, "APPROVED");
+
+  assert.equal(
+    auditEvents.filter((e) => e.action === "ABA_KHQR_PAYMENT_RECONCILIATION_REQUIRED").length,
+    1
+  );
+  assert.equal(
+    auditEvents.filter((e) => e.action === "ABA_KHQR_PAYMENT_VERIFIED").length,
+    0
+  );
+
+  // 3. Payment status endpoint agrees with committed DB state
+  const statusRes = createMockRes();
+  await getOrderPaymentStatus({ params: { id: orderId }, user: customer, pool: db }, statusRes);
+  assert.equal(statusRes.statusCode, 200);
+  assert.equal(statusRes.body.paid, true);
+  assert.equal(statusRes.body.paymentStatus, "PAID");
+  assert.equal(statusRes.body.orderStatus, "Cancelled");
+  assert.equal(statusRes.body.releasedToKitchenAt, null);
+  assert.equal(statusRes.body.needsReconciliation, true);
+  assert.equal(statusRes.body.payment.tranId, originalTranId);
+  assert.equal(statusRes.body.payment.status, "APPROVED");
+
+  // 4. Staff preparation queue excludes cancelled order; staff reconciliation list identifies it
+  const staffData = await fetchStaffOrdersAndReconciliation(db, {});
+  assert.equal(staffData.orders.length, 0, "Cancelled paid order must NOT enter kitchen preparation queue");
+  assert.equal(staffData.reconciliationOrders.length, 1, "Staff must see cancelled paid order for reconciliation");
+  assert.equal(staffData.reconciliationOrders[0].id, orderId);
+  assert.equal(staffData.reconciliationOrders[0].payment_tran_id, originalTranId);
+  assert.equal(staffData.reconciliationOrders[0].payment_apv, "APV_CANCEL_RACE_01");
+  assert.equal(staffData.reconciliationOrders[0].released_to_kitchen_at, null);
+
+  // Staff mutation guard: cannot release to kitchen, CAN mark Refunded for reconciliation
+  assert.equal(validateStaffOrderMutation(settledOrder, { nextStatus: "Pending" }).allowed, false);
+  assert.equal(validateStaffOrderMutation(settledOrder, { nextStatus: "Completed" }).allowed, false);
+  assert.equal(validateStaffOrderMutation(settledOrder, { nextStatus: "Refunded" }).allowed, true);
+
+  // Staff orders template renders the reconciliation panel with the original reference
+  const adminOrdersTpl = fs.readFileSync(path.resolve("views/admin/orders/orders.ejs"), "utf8");
+  const adminHtml = ejs.render(adminOrdersTpl, {
+    user: { role: "admin" },
+    orders: staffData.orders,
+    reconciliationOrders: staffData.reconciliationOrders,
+    locations: staffData.locations,
+    query: {},
+  });
+  assert.ok(adminHtml.includes("Payment Reconciliation Required"));
+  assert.ok(adminHtml.includes(originalTranId));
+  assert.ok(adminHtml.includes("APV_CANCEL_RACE_01"));
+
+  // 5. Customer payment page refresh: sees payment received, never prompted to pay again, does not poll
+  const pageRes = createMockRes();
+  await renderPaymentPage({ params: { id: orderId }, user: customer, pool: db }, pageRes);
+  assert.equal(pageRes.view, "website/payment");
+  assert.equal(pageRes.locals.needsReconciliation, true);
+
+  const paymentTpl = fs.readFileSync(path.resolve("views/website/payment.ejs"), "utf8");
+  const rawScriptMatch = paymentTpl.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(rawScriptMatch);
+  assert.equal(/<%|%>/.test(rawScriptMatch[1]), false, "payment.ejs inline script must contain no EJS tokens");
+  new vm.Script(rawScriptMatch[1], { filename: "payment.ejs.raw.js" });
+
+  const customerHtml = ejs.render(paymentTpl, pageRes.locals);
+  const customerMarkupWithoutScript = customerHtml.replace(/<script>[\s\S]*?<\/script>/g, "");
+  assert.ok(customerMarkupWithoutScript.includes("Payment received and recorded by ABA PayWay"));
+  assert.equal(customerMarkupWithoutScript.includes("Your order has been released to the kitchen"), false);
+  assert.equal(customerMarkupWithoutScript.includes('id="qr-section"'), false, "QR section must not be shown after payment received");
+  assert.equal(customerMarkupWithoutScript.includes('id="check-status-btn"'), false, "Check status button must not prompt to pay again");
+  assert.ok(customerMarkupWithoutScript.includes('data-is-paid="true"'));
+  assert.ok(customerMarkupWithoutScript.includes('data-needs-reconciliation="true"'));
+
+  const renderedScriptMatch = customerHtml.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(renderedScriptMatch);
+  const fetchCalls = [];
+  const intervalCalls = [];
+  const iconEl = { className: "" };
+  vm.runInNewContext(renderedScriptMatch[1], {
+    window: {},
+    encodeURIComponent,
+    document: {
+      getElementById: (id) => {
+        if (id === "payment-page") {
+          return {
+            dataset: {
+              orderId: String(orderId),
+              isOnline: "true",
+              isPaid: "true",
+              needsReconciliation: "true",
+            },
+          };
+        }
+        if (id === "verify-status-icon") return iconEl;
+        return null;
+      },
+    },
+    fetch: async (url) => fetchCalls.push(url),
+    setInterval: (fn, ms) => intervalCalls.push(ms),
+    clearInterval: () => {},
+  });
+  assert.equal(fetchCalls.length, 0, "Refreshed paid cancelled order must not poll");
+  assert.equal(intervalCalls.length, 0, "Refreshed paid cancelled order must not start poll timer");
+  assert.ok(iconEl.className.includes("fa-circle-info"));
+
+  // 6. Repeat verification short-circuits idempotently without calling ABA again or releasing
+  const countBeforeRepeat = abaClient.getCounts().checkCalls;
+  const repeatResult = await verifyOnlineOrderPayment({
+    pool: db,
+    orderId,
+    actor: customer,
+    env: DUMMY_ENV,
+    abaClient,
+    auditLogger,
+  });
+  assert.equal(abaClient.getCounts().checkCalls, countBeforeRepeat);
+  assert.equal(repeatResult.payload.paid, true);
+  assert.equal(repeatResult.payload.alreadySettled, true);
+  assert.equal(repeatResult.payload.newlyReleased, false);
+  assert.equal(repeatResult.payload.needsReconciliation, true);
+  assert.equal(repeatResult.payload.releasedToKitchenAt, null);
+});
+
+test("SUSHI-PAY-002 AC2 & AC3: Concurrent callback and polling requests for the same approval produce one settlement, at most one kitchen release, and API agreement with committed DB", async () => {
+  const db = createIsolatedFixtureDb();
+  const customer = { id: 10, email: "guest@example.test", role: "user" };
+  const abaClient = createStubAbaClient({
+    checkHandler: async ({ tranId }) => {
+      await new Promise((r) => setTimeout(r, 15));
+      return {
+        status: { code: "00", message: "Success.", tran_id: tranId },
+        data: {
+          original_amount: 10.0,
+          payment_amount: 10.0,
+          payment_currency: "USD",
+          payment_status: "APPROVED",
+          payment_status_code: 0,
+          apv: "APV_CONCURRENT_01",
+        },
+      };
+    },
+  });
+
+  const created = await createOrderFromCart({
+    pool: db,
+    user: customer,
+    body: { pickup_location: "Murakami Central" },
+    env: DUMMY_ENV,
+    abaClient,
+  });
+  const orderId = created.payload.orderId;
+  const tranId = created.payload.payment.tranId;
+
+  const cbRes = createMockRes();
+  const pollRes = createMockRes();
+
+  await Promise.all([
+    handleAbaCallback(
+      { pool: db, body: { tran_id: tranId }, ip: "127.0.0.1", abaClient },
+      cbRes
+    ),
+    verifyOrderPayment(
+      { params: { id: String(orderId) }, user: customer, pool: db, ip: "127.0.0.1", abaClient },
+      pollRes
+    ),
+  ]);
+
+  assert.equal(cbRes.statusCode, 200);
+  assert.equal(pollRes.statusCode, 200);
+  assert.equal(cbRes.body.received, true);
+  assert.equal(cbRes.body.verified, true);
+  assert.equal(pollRes.body.paid, true);
+
+  // Strictly one settlement and one kitchen release across callback + polling
+  const newlyReleasedCount = [cbRes.body.newlyReleased, pollRes.body.newlyReleased].filter(Boolean).length;
+  assert.equal(newlyReleasedCount, 1);
+  assert.equal(db.getState().payment_transactions.length, 1);
+
+  const dbOrder = db.getState().orders.find((o) => o.id === orderId);
+  assert.equal(dbOrder.payment_status, "PAID");
+  assert.equal(dbOrder.status, "Pending");
+  assert.ok(dbOrder.released_to_kitchen_at);
+
+  // Both API responses and status endpoint agree with committed DB state
+  assert.equal(pollRes.body.paymentStatus, dbOrder.payment_status);
+  assert.equal(pollRes.body.orderStatus, dbOrder.status);
+  assert.equal(pollRes.body.needsReconciliation, false);
+  assert.deepEqual(pollRes.body.releasedToKitchenAt, dbOrder.released_to_kitchen_at);
+
+  assert.equal(cbRes.body.paymentStatus, dbOrder.payment_status);
+  assert.equal(cbRes.body.orderStatus, dbOrder.status);
+  assert.equal(cbRes.body.needsReconciliation, false);
+  assert.deepEqual(cbRes.body.releasedToKitchenAt, dbOrder.released_to_kitchen_at);
+
+  const statusRes = createMockRes();
+  await getOrderPaymentStatus({ params: { id: orderId }, user: customer, pool: db }, statusRes);
+  assert.equal(statusRes.statusCode, 200);
+  assert.equal(statusRes.body.paid, true);
+  assert.equal(statusRes.body.paymentStatus, dbOrder.payment_status);
+  assert.equal(statusRes.body.orderStatus, dbOrder.status);
+  assert.equal(statusRes.body.needsReconciliation, false);
+  assert.deepEqual(statusRes.body.releasedToKitchenAt, dbOrder.released_to_kitchen_at);
 });

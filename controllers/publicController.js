@@ -2,7 +2,10 @@ import express from "express";
 import pool from "../config/db.js";
 import crypto from "crypto";
 import { checkAuthenticated, checkRole, canAccessOrder } from "../middleware/auth.js";
-import { createOrderFromCart } from "../services/paymentWorkflow.js";
+import {
+  createOrderFromCart,
+  isOrderPaidNeedingReconciliation,
+} from "../services/paymentWorkflow.js";
 
 const router = express.Router();
 
@@ -371,7 +374,9 @@ router.get("/api/payment/:id", checkAuthenticated, async (req, res) => {
       paymentMethod: order.payment_method,
       paymentStatus: order.payment_status || "UNPAID",
       status: order.status,
-      releasedToKitchenAt: order.released_to_kitchen_at || null
+      paid: String(order.payment_status || "").toUpperCase() === "PAID",
+      releasedToKitchenAt: order.released_to_kitchen_at || null,
+      needsReconciliation: isOrderPaidNeedingReconciliation(order)
     });
   } catch (err) {
     res.status(500).json({ error: "Server error" });

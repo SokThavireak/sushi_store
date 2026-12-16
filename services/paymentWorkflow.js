@@ -22,6 +22,74 @@ export const STAFF_VISIBLE_ORDER_SQL =
 export const STAFF_VISIBLE_ORDER_UNALIASED_SQL =
   "NOT (order_channel = 'online' AND (payment_status IS DISTINCT FROM 'PAID' OR released_to_kitchen_at IS NULL))";
 
+/**
+ * SQL predicate identifying paid online orders that were never released to the kitchen
+ * (for example, cancelled while ABA verification was in flight) and require staff reconciliation.
+ */
+export const STAFF_RECONCILIATION_ORDER_SQL =
+  "(o.order_channel = 'online' AND o.payment_status = 'PAID' AND o.released_to_kitchen_at IS NULL)";
+
+export const NON_RELEASABLE_ORDER_STATUSES = ["Cancelled", "Refunded"];
+
+/**
+ * Fetch active staff preparation queue orders (excluding unpaid/unreleased online orders)
+ * alongside paid online orders requiring staff reconciliation (never released to kitchen).
+ */
+export async function fetchStaffOrdersAndReconciliation(db, query = {}) {
+  let ordersSql = `SELECT o.*, u.email, l.address AS location_address FROM orders o LEFT JOIN users u ON o.user_id = u.id LEFT JOIN locations l ON o.pickup_location = l.name WHERE ${STAFF_VISIBLE_ORDER_SQL}`;
+  const params = [];
+  let paramIdx = 1;
+  if (query.status) {
+    ordersSql += ` AND o.status = $${paramIdx++}`;
+    params.push(query.status);
+  }
+  if (query.date) {
+    ordersSql += ` AND DATE(o.created_at) = $${paramIdx++}`;
+    params.push(query.date);
+  }
+  if (query.location) {
+    ordersSql += ` AND o.pickup_location = $${paramIdx++}`;
+    params.push(query.location);
+  }
+  ordersSql += ` ORDER BY CASE WHEN o.status LIKE '%Requested%' THEN 0 ELSE 1 END, o.created_at DESC`;
+
+  const result = await db.query(ordersSql, params);
+  const locResult = await db.query("SELECT * FROM locations ORDER BY name ASC");
+
+  let reconciliationOrders = [];
+  if (!db.isMock) {
+    try {
+      const reconRes = await db.query(
+        `SELECT o.*, u.email, l.address AS location_address,
+                pt.tran_id AS payment_tran_id, pt.apv AS payment_apv,
+                pt.verified_at AS payment_verified_at, pt.amount AS payment_amount,
+                pt.currency AS payment_currency
+         FROM orders o
+         LEFT JOIN users u ON o.user_id = u.id
+         LEFT JOIN locations l ON o.pickup_location = l.name
+         LEFT JOIN LATERAL (
+           SELECT tran_id, apv, verified_at, amount, currency
+           FROM payment_transactions
+           WHERE order_id = o.id AND status = 'APPROVED'
+           ORDER BY id DESC
+           LIMIT 1
+         ) pt ON TRUE
+         WHERE ${STAFF_RECONCILIATION_ORDER_SQL}
+         ORDER BY COALESCE(o.paid_at, o.created_at) DESC`
+      );
+      reconciliationOrders = reconRes.rows;
+    } catch (reconErr) {
+      console.error("[STAFF_RECONCILIATION_QUERY_ERROR]", reconErr.message);
+    }
+  }
+
+  return {
+    orders: result.rows,
+    reconciliationOrders,
+    locations: locResult.rows,
+  };
+}
+
 // In-process locks to serialize concurrent checkout and verification calls on the same key
 const userCheckoutLocks = new Map();
 const orderVerifyLocks = new Map();
@@ -56,11 +124,28 @@ export function isOnlineOrder(order) {
   return String(order.order_channel || "").toLowerCase() === "online";
 }
 
+export function isOrderPaymentSettled(order) {
+  if (!order) return false;
+  return String(order.payment_status || "").toUpperCase() === "PAID";
+}
+
+export function isOrderEligibleForKitchenRelease(order) {
+  if (!order) return false;
+  const status = String(order.status || "").trim();
+  return !NON_RELEASABLE_ORDER_STATUSES.includes(status);
+}
+
 export function isOrderPaidAndReleased(order) {
   if (!order) return false;
+  return isOrderPaymentSettled(order) && Boolean(order.released_to_kitchen_at);
+}
+
+export function isOrderPaidNeedingReconciliation(order) {
+  if (!order) return false;
   return (
-    String(order.payment_status || "").toUpperCase() === "PAID" &&
-    Boolean(order.released_to_kitchen_at)
+    isOnlineOrder(order) &&
+    isOrderPaymentSettled(order) &&
+    !order.released_to_kitchen_at
   );
 }
 
@@ -95,7 +180,21 @@ export function validateStaffOrderMutation(order, { nextStatus, nextPaymentMetho
       };
     }
 
-    if (!isOrderPaidAndReleased(order)) {
+    if (isOrderPaidNeedingReconciliation(order)) {
+      if (
+        nextStatus !== undefined &&
+        nextStatus !== null &&
+        String(nextStatus) !== "Cancelled" &&
+        String(nextStatus) !== "Refunded"
+      ) {
+        return {
+          allowed: false,
+          statusCode: 403,
+          error:
+            "Paid cancelled online orders cannot be released to kitchen preparation; reconcile or mark Refunded instead.",
+        };
+      }
+    } else if (!isOrderPaidAndReleased(order)) {
       if (nextStatus !== undefined && nextStatus !== null && String(nextStatus) !== "Cancelled" && String(nextStatus) !== "Awaiting Payment") {
         return {
           allowed: false,
@@ -623,8 +722,9 @@ export async function verifyOnlineOrderPayment({
 
     const tx = txLookup.rows[0];
 
-    // Idempotent short-circuit if already verified PAID and released
-    if (isOrderPaidAndReleased(order) && tx.status === "APPROVED") {
+    // Idempotent short-circuit if payment is already settled (released or awaiting reconciliation)
+    if (isOrderPaymentSettled(order) && tx.status === "APPROVED") {
+      const needsReconciliation = isOrderPaidNeedingReconciliation(order);
       return {
         statusCode: 200,
         payload: {
@@ -632,11 +732,18 @@ export async function verifyOnlineOrderPayment({
           paid: true,
           alreadySettled: true,
           newlyReleased: false,
+          needsReconciliation,
           outcome: "APPROVED",
           orderId: order.id,
-          paymentStatus: "PAID",
+          paymentStatus: order.payment_status,
           orderStatus: order.status,
-          releasedToKitchenAt: order.released_to_kitchen_at,
+          releasedToKitchenAt: order.released_to_kitchen_at || null,
+          ...(needsReconciliation
+            ? {
+                message:
+                  "Payment was received and recorded against your original reference, but this order was cancelled and was not released to the kitchen. Do not pay again — please contact staff for reconciliation.",
+              }
+            : {}),
           payment: serializePaymentForClient(tx),
         },
       };
@@ -697,8 +804,9 @@ export async function verifyOnlineOrderPayment({
       const lockedTx = lockedTxRes.rows[0];
 
       // Concurrent check may have already settled this order
-      if (isOrderPaidAndReleased(lockedOrder) && lockedTx.status === "APPROVED") {
+      if (isOrderPaymentSettled(lockedOrder) && lockedTx.status === "APPROVED") {
         await client.query("COMMIT");
+        const needsReconciliation = isOrderPaidNeedingReconciliation(lockedOrder);
         return {
           statusCode: 200,
           payload: {
@@ -706,11 +814,18 @@ export async function verifyOnlineOrderPayment({
             paid: true,
             alreadySettled: true,
             newlyReleased: false,
+            needsReconciliation,
             outcome: "APPROVED",
             orderId: lockedOrder.id,
-            paymentStatus: "PAID",
+            paymentStatus: lockedOrder.payment_status,
             orderStatus: lockedOrder.status,
-            releasedToKitchenAt: lockedOrder.released_to_kitchen_at,
+            releasedToKitchenAt: lockedOrder.released_to_kitchen_at || null,
+            ...(needsReconciliation
+              ? {
+                  message:
+                    "Payment was received and recorded against your original reference, but this order was cancelled and was not released to the kitchen. Do not pay again — please contact staff for reconciliation.",
+                }
+              : {}),
             payment: serializePaymentForClient(lockedTx),
           },
         };
@@ -723,7 +838,7 @@ export async function verifyOnlineOrderPayment({
                provider_status_code = $1,
                provider_payment_status = 'APPROVED',
                apv = $2,
-               verified_at = NOW(),
+               verified_at = COALESCE(verified_at, NOW()),
                last_checked_at = NOW(),
                updated_at = NOW()
            WHERE id = $3 AND status <> 'APPROVED'
@@ -731,22 +846,41 @@ export async function verifyOnlineOrderPayment({
           [evaluation.providerStatusCode, evaluation.apv, lockedTx.id]
         );
 
-        const orderUpdateRes = await client.query(
-          `UPDATE orders
-           SET payment_status = 'PAID',
-               paid_at = COALESCE(paid_at, NOW()),
-               released_to_kitchen_at = COALESCE(released_to_kitchen_at, NOW()),
-               status = CASE WHEN status = 'Awaiting Payment' THEN 'Pending' ELSE status END
-           WHERE id = $1 AND payment_status <> 'PAID' AND released_to_kitchen_at IS NULL
-           RETURNING *`,
-          [lockedOrder.id]
-        );
+        // Recheck order eligibility under the DB row lock before releasing to kitchen
+        const eligibleForRelease = isOrderEligibleForKitchenRelease(lockedOrder);
+
+        const orderUpdateRes = eligibleForRelease
+          ? await client.query(
+              `UPDATE orders
+               SET payment_status = 'PAID',
+                   paid_at = COALESCE(paid_at, NOW()),
+                   released_to_kitchen_at = COALESCE(released_to_kitchen_at, NOW()),
+                   status = CASE WHEN status = 'Awaiting Payment' THEN 'Pending' ELSE status END
+               WHERE id = $1
+                 AND payment_status <> 'PAID'
+                 AND released_to_kitchen_at IS NULL
+                 AND status NOT IN ('Cancelled', 'Refunded')
+               RETURNING *`,
+              [lockedOrder.id]
+            )
+          : await client.query(
+              `UPDATE orders
+               SET payment_status = 'PAID',
+                   paid_at = COALESCE(paid_at, NOW())
+               WHERE id = $1 AND payment_status <> 'PAID'
+               RETURNING *`,
+              [lockedOrder.id]
+            );
 
         await client.query("COMMIT");
 
         const updatedOrder = orderUpdateRes.rows[0] || lockedOrder;
         const updatedTx = txUpdateRes.rows[0] || lockedTx;
-        const newlyReleased = orderUpdateRes.rows.length > 0;
+        const isPaid = isOrderPaymentSettled(updatedOrder);
+        const releasedToKitchenAt = updatedOrder.released_to_kitchen_at || null;
+        const newlySettled = orderUpdateRes.rows.length > 0;
+        const newlyReleased = eligibleForRelease && newlySettled && Boolean(releasedToKitchenAt);
+        const needsReconciliation = isOrderPaidNeedingReconciliation(updatedOrder);
 
         if (newlyReleased) {
           await auditLogger(pool, {
@@ -763,20 +897,43 @@ export async function verifyOnlineOrderPayment({
             },
             ip,
           });
+        } else if (newlySettled && needsReconciliation) {
+          await auditLogger(pool, {
+            userId: actor ? actor.id : lockedOrder.user_id,
+            role: actor ? actor.role : "system",
+            action: "ABA_KHQR_PAYMENT_RECONCILIATION_REQUIRED",
+            targetType: "ORDER",
+            targetId: lockedOrder.id,
+            details: {
+              tranId: lockedTx.tran_id,
+              amount: Number(lockedTx.amount).toFixed(2),
+              currency: lockedTx.currency,
+              apv: evaluation.apv,
+              orderStatus: updatedOrder.status,
+            },
+            ip,
+          });
         }
 
         return {
           statusCode: 200,
           payload: {
             success: true,
-            paid: true,
-            alreadySettled: !newlyReleased,
+            paid: isPaid,
+            alreadySettled: !newlySettled,
             newlyReleased,
+            needsReconciliation,
             outcome: "APPROVED",
             orderId: updatedOrder.id,
             paymentStatus: updatedOrder.payment_status,
             orderStatus: updatedOrder.status,
-            releasedToKitchenAt: updatedOrder.released_to_kitchen_at,
+            releasedToKitchenAt,
+            ...(needsReconciliation
+              ? {
+                  message:
+                    "Payment was received and recorded against your original reference, but this order was cancelled and was not released to the kitchen. Do not pay again — please contact staff for reconciliation.",
+                }
+              : {}),
             payment: serializePaymentForClient(updatedTx),
           },
         };
