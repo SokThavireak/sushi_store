@@ -4,6 +4,17 @@ import pool from "../config/db.js";
 import { checkAuthenticated, checkRole } from "../middleware/auth.js";
 import upload, { getCompressedImageUrl } from "../config/cloudinary.js";
 import { logAuditEvent } from "../middleware/security.js";
+import {
+  STAFF_VISIBLE_ORDER_SQL,
+  STAFF_VISIBLE_ORDER_UNALIASED_SQL,
+  fetchStaffOrdersAndReconciliation,
+  updateStaffOrderStatusAtomically,
+} from "../services/paymentWorkflow.js";
+import {
+  updateAdminOrderStatusApi,
+  handleAdminOrderRequestApi,
+  updateAdminOrderDetailsApi,
+} from "./orderController.js";
 
 const app = express.Router();
 const saltRounds = 10;
@@ -31,11 +42,11 @@ app.get("/admin/dashboard", checkAuthenticated, checkRole(["manager", "admin", "
 
     const productCountRes = await client.query("SELECT COUNT(*) FROM products");
     const userCountRes = await client.query("SELECT COUNT(*) FROM users");
-    const orderCountRes = await client.query(`SELECT COUNT(*) FROM orders WHERE 1=1 ${locationFilterClause}`, queryParams);
-    const revenueRes = await client.query(`SELECT SUM(total_price) FROM orders WHERE status = 'Completed' ${locationFilterClause}`, queryParams);
+    const orderCountRes = await client.query(`SELECT COUNT(*) FROM orders WHERE ${STAFF_VISIBLE_ORDER_UNALIASED_SQL} ${locationFilterClause}`, queryParams);
+    const revenueRes = await client.query(`SELECT SUM(total_price) FROM orders WHERE status = 'Completed' AND ${STAFF_VISIBLE_ORDER_UNALIASED_SQL} ${locationFilterClause}`, queryParams);
     
-    const chartRes = await client.query(`SELECT to_char(created_at, 'Mon DD') as day, SUM(total_price) as daily_sales FROM orders WHERE status = 'Completed' AND created_at > NOW() - INTERVAL '7 days' ${locationFilterClause} GROUP BY day, created_at ORDER BY created_at ASC`, queryParams);
-    const statusRes = await client.query(`SELECT status, COUNT(*) as count FROM orders WHERE 1=1 ${locationFilterClause} GROUP BY status`, queryParams);
+    const chartRes = await client.query(`SELECT to_char(created_at, 'Mon DD') as day, SUM(total_price) as daily_sales FROM orders WHERE status = 'Completed' AND ${STAFF_VISIBLE_ORDER_UNALIASED_SQL} AND created_at > NOW() - INTERVAL '7 days' ${locationFilterClause} GROUP BY day, created_at ORDER BY created_at ASC`, queryParams);
+    const statusRes = await client.query(`SELECT status, COUNT(*) as count FROM orders WHERE ${STAFF_VISIBLE_ORDER_UNALIASED_SQL} ${locationFilterClause} GROUP BY status`, queryParams);
 
     client.release();
     res.render("admin/dashboard.ejs", { title: "Dashboard", productsCount: productCountRes.rows[0].count, userCount: userCountRes.rows[0].count, ordersCount: orderCountRes.rows[0].count, totalRevenue: parseFloat(revenueRes.rows[0].sum || 0).toFixed(2), chartData: chartRes.rows, statusData: statusRes.rows, locations: allLocationsRes.rows, currentFilter: filterLocationName || "All" });
@@ -64,7 +75,7 @@ app.get("/admin/reports", checkAuthenticated, checkRole(["manager", "admin", "st
       dbParams.push(filterLocationName);
     }
 
-    const ordersRes = await pool.query(`SELECT o.*, u.email FROM orders o LEFT JOIN users u ON o.user_id = u.id WHERE DATE(o.created_at) = $1 ${locationSql} ORDER BY o.created_at DESC`, dbParams);
+    const ordersRes = await pool.query(`SELECT o.*, u.email FROM orders o LEFT JOIN users u ON o.user_id = u.id WHERE DATE(o.created_at) = $1 AND ${STAFF_VISIBLE_ORDER_SQL} ${locationSql} ORDER BY o.created_at DESC`, dbParams);
     let grossSales = 0, completedCount = 0;
     ordersRes.rows.forEach(o => { if (o.status === "Completed") { grossSales += parseFloat(o.total_price); completedCount++; } });
 
@@ -74,31 +85,31 @@ app.get("/admin/reports", checkAuthenticated, checkRole(["manager", "admin", "st
 
 app.get("/admin/orders", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff", "cashier"]), async (req, res) => {
   try {
-    let query = `SELECT o.*, u.email, l.address AS location_address FROM orders o LEFT JOIN users u ON o.user_id = u.id LEFT JOIN locations l ON o.pickup_location = l.name WHERE 1=1`;
-    let params = [];
-    let paramIdx = 1;
-    if (req.query.status) {
-      query += ` AND o.status = $${paramIdx++}`;
-      params.push(req.query.status);
-    }
-    if (req.query.date) {
-      query += ` AND DATE(o.created_at) = $${paramIdx++}`;
-      params.push(req.query.date);
-    }
-    if (req.query.location) {
-      query += ` AND o.pickup_location = $${paramIdx++}`;
-      params.push(req.query.location);
-    }
-    query += ` ORDER BY CASE WHEN o.status LIKE '%Requested%' THEN 0 ELSE 1 END, o.created_at DESC`;
-    const result = await pool.query(query, params);
-    const locResult = await pool.query("SELECT * FROM locations ORDER BY name ASC");
-    res.render("admin/orders/orders", { title: "Order Management", orders: result.rows, query: req.query, locations: locResult.rows });
+    const db = req.pool || pool;
+    const { orders, reconciliationOrders, locations } = await fetchStaffOrdersAndReconciliation(db, req.query);
+    res.render("admin/orders/orders", {
+      title: "Order Management",
+      orders,
+      reconciliationOrders,
+      query: req.query,
+      locations,
+    });
   } catch (err) { res.status(500).send("Server Error"); }
 });
 
 app.patch("/admin/orders/:id/status", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff", "cashier"]), async (req, res) => {
   try {
-    await pool.query("UPDATE orders SET status = $1 WHERE id = $2", [req.body.status, req.params.id]);
+    const db = req.pool || pool;
+    const result = await updateStaffOrderStatusAtomically({
+      pool: db,
+      orderId: req.params.id,
+      nextStatus: req.body.status,
+      expectedStatus: req.body.expected_status,
+      expectedPaymentStatus: req.body.expected_payment_status,
+    });
+    if (!result.ok) {
+      return res.status(result.statusCode).send(result.error);
+    }
     const msg = encodeURIComponent(`Order ${req.params.id} set to ${req.body.status}`);
     res.redirect(`/admin/orders?msg=${msg}`);
   } catch (err) { res.status(500).send("Error"); }
@@ -107,14 +118,28 @@ app.patch("/admin/orders/:id/status", checkAuthenticated, checkRole(["manager", 
 app.post("/admin/orders/handle-request/:id", checkAuthenticated, checkRole(["admin", "manager", "store_manager", "staff", "cashier"]), async (req, res) => {
   const { action } = req.body;
   let newStatus = "";
-  if (action === "approve_cancel") newStatus = "Cancelled";
-  if (action === "reject_cancel") newStatus = "Pending";
-  if (action === "approve_refund") newStatus = "Refunded";
-  if (action === "reject_refund") newStatus = "Completed";
+  let expectedStatus = "";
+  if (action === "approve_cancel") { newStatus = "Cancelled"; expectedStatus = "Cancel Requested"; }
+  if (action === "reject_cancel") { newStatus = "Pending"; expectedStatus = "Cancel Requested"; }
+  if (action === "approve_refund") { newStatus = "Refunded"; expectedStatus = "Refund Requested"; }
+  if (action === "reject_refund") { newStatus = "Completed"; expectedStatus = "Refund Requested"; }
+  if (!newStatus) {
+    return res.status(400).send("Invalid order request action");
+  }
   try {
-    await pool.query("UPDATE orders SET status = $1 WHERE id = $2", [newStatus, req.params.id]);
+    const db = req.pool || pool;
+    const result = await updateStaffOrderStatusAtomically({
+      pool: db,
+      orderId: req.params.id,
+      nextStatus: newStatus,
+      expectedStatus,
+      expectedPaymentStatus: req.body.expected_payment_status,
+    });
+    if (!result.ok) {
+      return res.status(result.statusCode).send(result.error);
+    }
     res.redirect("/admin/orders");
-  } catch (err) { res.redirect("/admin/orders"); }
+  } catch (err) { res.status(500).send("Error"); }
 });
 
 app.delete("/admin/orders/delete/:id", checkAuthenticated, checkRole(["manager", "admin", "store_manager"]), async (req, res) => {
@@ -161,7 +186,21 @@ app.get("/admin/order/edit/:id", checkAuthenticated, checkRole(["manager", "admi
 
 app.put("/admin/order/update/:id", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff", "cashier"]), async (req, res) => {
     try {
-        await pool.query("UPDATE orders SET status=$1, payment_method=$2, pickup_location=$3, table_number=$4 WHERE id=$5", [req.body.status, req.body.payment_method, req.body.pickup_location, req.body.table_number, req.params.id]);
+        const db = req.pool || pool;
+        const result = await updateStaffOrderStatusAtomically({
+          pool: db,
+          orderId: req.params.id,
+          nextStatus: req.body.status,
+          nextPaymentMethod: req.body.payment_method,
+          pickupLocation: req.body.pickup_location,
+          tableNumber: req.body.table_number,
+          expectedStatus: req.body.expected_status,
+          expectedPaymentStatus: req.body.expected_payment_status,
+          includeDetails: true,
+        });
+        if (!result.ok) {
+          return res.status(result.statusCode).send(result.error);
+        }
         res.redirect("/admin/orders");
     } catch (err) { res.status(500).send("Error"); }
 });
@@ -198,7 +237,21 @@ app.patch("/admin/orders/items/update/:itemId", checkAuthenticated, checkRole(["
 
 app.put("/admin/orders/update/:id", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff", "cashier"]), async (req, res) => {
   try {
-    await pool.query("UPDATE orders SET status=$1, payment_method=$2, pickup_location=$3, table_number=$4 WHERE id=$5", [req.body.status, req.body.payment_method, req.body.pickup_location, req.body.table_number, req.params.id]);
+    const db = req.pool || pool;
+    const result = await updateStaffOrderStatusAtomically({
+      pool: db,
+      orderId: req.params.id,
+      nextStatus: req.body.status,
+      nextPaymentMethod: req.body.payment_method,
+      pickupLocation: req.body.pickup_location,
+      tableNumber: req.body.table_number,
+      expectedStatus: req.body.expected_status,
+      expectedPaymentStatus: req.body.expected_payment_status,
+      includeDetails: true,
+    });
+    if (!result.ok) {
+      return res.status(result.statusCode).send(result.error);
+    }
     res.redirect("/admin/orders");
   } catch (err) { res.status(500).send("Error"); }
 });
@@ -491,11 +544,11 @@ app.get("/api/admin/dashboard", checkAuthenticated, checkRole(["manager", "admin
 
     const productCountRes = await client.query("SELECT COUNT(*) FROM products");
     const userCountRes = await client.query("SELECT COUNT(*) FROM users");
-    const orderCountRes = await client.query(`SELECT COUNT(*) FROM orders WHERE 1=1 ${locationFilterClause}`, queryParams);
-    const revenueRes = await client.query(`SELECT SUM(total_price) FROM orders WHERE status = 'Completed' ${locationFilterClause}`, queryParams);
+    const orderCountRes = await client.query(`SELECT COUNT(*) FROM orders WHERE ${STAFF_VISIBLE_ORDER_UNALIASED_SQL} ${locationFilterClause}`, queryParams);
+    const revenueRes = await client.query(`SELECT SUM(total_price) FROM orders WHERE status = 'Completed' AND ${STAFF_VISIBLE_ORDER_UNALIASED_SQL} ${locationFilterClause}`, queryParams);
     
-    const chartRes = await client.query(`SELECT to_char(created_at, 'Mon DD') as day, SUM(total_price) as daily_sales FROM orders WHERE status = 'Completed' AND created_at > NOW() - INTERVAL '7 days' ${locationFilterClause} GROUP BY day, created_at ORDER BY created_at ASC`, queryParams);
-    const statusRes = await client.query(`SELECT status, COUNT(*) as count FROM orders WHERE 1=1 ${locationFilterClause} GROUP BY status`, queryParams);
+    const chartRes = await client.query(`SELECT to_char(created_at, 'Mon DD') as day, SUM(total_price) as daily_sales FROM orders WHERE status = 'Completed' AND ${STAFF_VISIBLE_ORDER_UNALIASED_SQL} AND created_at > NOW() - INTERVAL '7 days' ${locationFilterClause} GROUP BY day, created_at ORDER BY created_at ASC`, queryParams);
+    const statusRes = await client.query(`SELECT status, COUNT(*) as count FROM orders WHERE ${STAFF_VISIBLE_ORDER_UNALIASED_SQL} ${locationFilterClause} GROUP BY status`, queryParams);
 
     client.release();
     res.json({
@@ -533,7 +586,7 @@ app.get("/api/admin/reports", checkAuthenticated, checkRole(["manager", "admin",
       dbParams.push(filterLocationName);
     }
 
-    const ordersRes = await pool.query(`SELECT o.*, u.email FROM orders o LEFT JOIN users u ON o.user_id = u.id WHERE DATE(o.created_at) = $1 ${locationSql} ORDER BY o.created_at DESC`, dbParams);
+    const ordersRes = await pool.query(`SELECT o.*, u.email FROM orders o LEFT JOIN users u ON o.user_id = u.id WHERE DATE(o.created_at) = $1 AND ${STAFF_VISIBLE_ORDER_SQL} ${locationSql} ORDER BY o.created_at DESC`, dbParams);
     let grossSales = 0, completedCount = 0;
     ordersRes.rows.forEach(o => { if (o.status === "Completed") { grossSales += parseFloat(o.total_price); completedCount++; } });
 
@@ -554,25 +607,9 @@ app.get("/api/admin/reports", checkAuthenticated, checkRole(["manager", "admin",
 
 app.get("/api/admin/orders", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff", "cashier"]), async (req, res) => {
   try {
-    let query = `SELECT o.*, u.email, l.address AS location_address FROM orders o LEFT JOIN users u ON o.user_id = u.id LEFT JOIN locations l ON o.pickup_location = l.name WHERE 1=1`;
-    let params = [];
-    let paramIdx = 1;
-    if (req.query.status) {
-      query += ` AND o.status = $${paramIdx++}`;
-      params.push(req.query.status);
-    }
-    if (req.query.date) {
-      query += ` AND DATE(o.created_at) = $${paramIdx++}`;
-      params.push(req.query.date);
-    }
-    if (req.query.location) {
-      query += ` AND o.pickup_location = $${paramIdx++}`;
-      params.push(req.query.location);
-    }
-    query += ` ORDER BY CASE WHEN o.status LIKE '%Requested%' THEN 0 ELSE 1 END, o.created_at DESC`;
-    const result = await pool.query(query, params);
-    const locResult = await pool.query("SELECT * FROM locations ORDER BY name ASC");
-    res.json({ orders: result.rows, locations: locResult.rows });
+    const db = req.pool || pool;
+    const { orders, reconciliationOrders, locations } = await fetchStaffOrdersAndReconciliation(db, req.query);
+    res.json({ orders, reconciliationOrders, locations });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -708,42 +745,14 @@ app.get("/api/admin/category", checkAuthenticated, checkRole(["manager", "admin"
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.patch("/api/admin/orders/:id/status", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff", "cashier"]), async (req, res) => {
-  try {
-    await pool.query("UPDATE orders SET status = $1 WHERE id = $2", [req.body.status, req.params.id]);
-    await logAuditEvent(pool, {
-      userId: req.user.id,
-      role: req.user.role,
-      action: "UPDATE_ORDER_STATUS",
-      targetType: "ORDER",
-      targetId: req.params.id,
-      details: { newStatus: req.body.status },
-      ip: req.ip
-    });
-    res.json({ success: true, message: `Order status updated to ${req.body.status}` });
-  } catch (err) { res.status(500).json({ error: err.message }); }
+app.patch("/api/admin/orders/:id/status", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff", "cashier"]), (req, res) => {
+  req.pool = req.pool || pool;
+  return updateAdminOrderStatusApi(req, res);
 });
 
-app.post("/api/admin/orders/handle-request/:id", checkAuthenticated, checkRole(["admin", "manager", "store_manager", "staff", "cashier"]), async (req, res) => {
-  const { action } = req.body;
-  let newStatus = "";
-  if (action === "approve_cancel") newStatus = "Cancelled";
-  if (action === "reject_cancel") newStatus = "Pending";
-  if (action === "approve_refund") newStatus = "Refunded";
-  if (action === "reject_refund") newStatus = "Completed";
-  try {
-    await pool.query("UPDATE orders SET status = $1 WHERE id = $2", [newStatus, req.params.id]);
-    await logAuditEvent(pool, {
-      userId: req.user.id,
-      role: req.user.role,
-      action: `HANDLE_REQUEST_${action ? action.toUpperCase() : "UNKNOWN"}`,
-      targetType: "ORDER",
-      targetId: req.params.id,
-      details: { newStatus },
-      ip: req.ip
-    });
-    res.json({ success: true, message: `Request handled successfully: ${newStatus}` });
-  } catch (err) { res.status(500).json({ error: err.message }); }
+app.post("/api/admin/orders/handle-request/:id", checkAuthenticated, checkRole(["admin", "manager", "store_manager", "staff", "cashier"]), (req, res) => {
+  req.pool = req.pool || pool;
+  return handleAdminOrderRequestApi(req, res);
 });
 
 app.delete("/api/admin/orders/delete/:id", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff", "cashier"]), async (req, res) => {
@@ -762,20 +771,9 @@ app.delete("/api/admin/orders/delete/:id", checkAuthenticated, checkRole(["manag
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.put("/api/admin/orders/update/:id", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff", "cashier"]), async (req, res) => {
-  try {
-    await pool.query("UPDATE orders SET status=$1, payment_method=$2, pickup_location=$3, table_number=$4 WHERE id=$5", [req.body.status, req.body.payment_method, req.body.pickup_location, req.body.table_number, req.params.id]);
-    await logAuditEvent(pool, {
-      userId: req.user.id,
-      role: req.user.role,
-      action: "UPDATE_ORDER_DETAILS",
-      targetType: "ORDER",
-      targetId: req.params.id,
-      details: { status: req.body.status, method: req.body.payment_method, table: req.body.table_number },
-      ip: req.ip
-    });
-    res.json({ success: true, message: "Order updated successfully" });
-  } catch (err) { res.status(500).json({ error: err.message }); }
+app.put("/api/admin/orders/update/:id", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff", "cashier"]), (req, res) => {
+  req.pool = req.pool || pool;
+  return updateAdminOrderDetailsApi(req, res);
 });
 
 app.delete("/api/admin/orders/items/delete/:itemId", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff", "cashier"]), async (req, res) => {

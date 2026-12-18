@@ -77,6 +77,67 @@
     </form>
 <% } %>
 
+<% if (typeof reconciliationOrders !== 'undefined' && reconciliationOrders.length > 0) { %>
+<div id="payment-reconciliation-panel" class="mb-6 bg-amber-50 dark:bg-amber-950/40 rounded-xl shadow-sm border border-amber-300 dark:border-amber-700 overflow-hidden transition-colors">
+  <div class="p-5 border-b border-amber-200 dark:border-amber-800 flex justify-between items-center">
+    <div>
+      <h3 class="font-bold text-amber-900 dark:text-amber-200 text-base flex items-center gap-2">
+        <i class="fa-solid fa-triangle-exclamation"></i>
+        Payment Reconciliation Required (Not Released to Kitchen)
+      </h3>
+      <p class="text-xs text-amber-800 dark:text-amber-300 mt-1">
+        Verified ABA PayWay payments received for cancelled or ineligible orders. Kitchen preparation was not triggered.
+      </p>
+    </div>
+    <span class="text-xs font-bold bg-amber-200 dark:bg-amber-900 text-amber-900 dark:text-amber-200 px-2.5 py-1 rounded">
+      <%= reconciliationOrders.length %> Pending
+    </span>
+  </div>
+  <div class="overflow-x-auto">
+    <table class="w-full text-left">
+      <thead class="bg-amber-100/70 dark:bg-amber-900/30 text-amber-900 dark:text-amber-200 text-xs uppercase">
+        <tr>
+          <th class="p-3.5">Order</th>
+          <th class="p-3.5">Customer</th>
+          <th class="p-3.5">ABA Reference</th>
+          <th class="p-3.5">Amount</th>
+          <th class="p-3.5">Order / Payment Status</th>
+          <th class="p-3.5 text-right">Action</th>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-amber-200/70 dark:divide-amber-800/70 text-sm">
+        <% reconciliationOrders.forEach(order => { %>
+          <tr>
+            <td class="p-3.5 font-mono text-xs text-amber-950 dark:text-amber-100">#<%= order.id %></td>
+            <td class="p-3.5 text-xs text-amber-900 dark:text-amber-200"><%= order.email || 'Guest' %></td>
+            <td class="p-3.5 font-mono text-xs text-amber-950 dark:text-amber-100">
+              <%= order.payment_tran_id || 'N/A' %>
+              <% if (order.payment_apv) { %>
+                <span class="block text-[11px] text-amber-700 dark:text-amber-300">APV: <%= order.payment_apv %></span>
+              <% } %>
+            </td>
+            <td class="p-3.5 font-bold text-amber-950 dark:text-amber-100">$<%= Number(order.total_price).toFixed(2) %></td>
+            <td class="p-3.5">
+              <span class="inline-block bg-red-100 text-red-800 dark:bg-red-900/40 dark:text-red-300 px-2 py-0.5 rounded-full text-xs font-bold mr-1">
+                <%= order.status %>
+              </span>
+              <span class="inline-block bg-amber-200 text-amber-900 dark:bg-amber-900/60 dark:text-amber-200 px-2 py-0.5 rounded-full text-xs font-bold">
+                <%= order.payment_status %> · Reconcile
+              </span>
+            </td>
+            <td class="p-3.5 text-right">
+              <a href="/admin/order/edit/<%= order.id %>" class="inline-block px-3 py-1 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold transition">
+                Review / Reconcile
+              </a>
+            </td>
+          </tr>
+        <% }) %>
+      </tbody>
+    </table>
+  </div>
+</div>
+<% } %>
+
 <div class="bg-white dark:bg-gray-900/95 rounded-xl shadow-sm border border-gray-100 dark:border-gray-700 overflow-hidden transition-colors">
   <% if (orders && orders.length > 0) { %>
     <!-- No static success banner -->
@@ -177,7 +238,11 @@
                 
                 <td class="p-4 flex justify-end gap-2 items-center">
                     
-                    <% if (order.status !== 'Completed' && order.status !== 'Cancelled' && order.status !== 'Refunded') { %>
+                    <% if (order.order_channel === 'online') { %>
+                        <span class="px-2.5 py-1 bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 rounded text-[11px] font-bold">
+                            Online · Verified Paid
+                        </span>
+                    <% } else if (order.status !== 'Completed' && order.status !== 'Cancelled' && order.status !== 'Refunded') { %>
                         <button type="button" onclick="checkoutOrder('<%= order.id %>', '<%= order.total_price %>')" 
                                 class="px-3 py-1.5 bg-emerald-500 hover:bg-emerald-600 text-white rounded-lg text-xs font-bold transition shadow-sm flex items-center gap-1">
                             <i class="fa-solid fa-cash-register"></i> Pay
@@ -216,6 +281,8 @@
                         <form action="/admin/orders/<%= order.id %>/status" method="POST" onsubmit="return confirmAction(event, 'Approve Order?')">
                             <input type="hidden" name="_method" value="PATCH">
                             <input type="hidden" name="status" value="Completed">
+                            <input type="hidden" name="expected_status" value="<%= order.status %>">
+                            <input type="hidden" name="expected_payment_status" value="<%= order.payment_status || 'UNPAID' %>">
                             <button type="submit" class="px-3 py-1.5 bg-green-600 text-white hover:bg-green-700 rounded-lg text-xs font-bold transition shadow-sm">
                                 Approve
                             </button>
@@ -224,6 +291,8 @@
                         <form action="/admin/orders/<%= order.id %>/status" method="POST" onsubmit="return doubleCancelConfirm(event)">
                             <input type="hidden" name="_method" value="PATCH">
                             <input type="hidden" name="status" value="Cancelled">
+                            <input type="hidden" name="expected_status" value="<%= order.status %>">
+                            <input type="hidden" name="expected_payment_status" value="<%= order.payment_status || 'UNPAID' %>">
                             <button type="submit" class="px-3 py-1.5 bg-white border border-red-200 text-red-500 hover:bg-red-50 rounded-lg text-xs font-bold transition shadow-sm">
                                 Cancel
                             </button>

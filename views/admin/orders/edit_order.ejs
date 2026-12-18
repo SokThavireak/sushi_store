@@ -24,6 +24,8 @@
 
     <form action="/admin/order/update/<%= order.id %>" method="POST" class="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8" onsubmit="return doubleUpdateConfirm(event)">
         <input type="hidden" name="_method" value="PUT">
+        <input type="hidden" name="expected_status" value="<%= order.status %>">
+        <input type="hidden" name="expected_payment_status" value="<%= order.payment_status || 'UNPAID' %>">
         
         <div>
             <label class="block text-xs font-bold text-gray-500 uppercase mb-1">Status</label>

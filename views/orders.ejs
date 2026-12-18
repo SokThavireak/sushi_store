@@ -61,9 +61,14 @@
                                 </td>
 
                                 <td class="p-5">
-                                    <span class="px-2 py-1 rounded text-xs font-bold <%= order.payment_method === 'QR' ? 'bg-blue-100 text-blue-600 dark:bg-blue-900/40 dark:text-blue-400' : 'bg-green-100 text-green-600 dark:bg-green-900/40 dark:text-green-400' %>">
-                                        <%= order.payment_method %>
-                                    </span>
+                                    <div class="flex flex-col gap-1">
+                                        <span class="px-2 py-1 rounded text-xs font-bold w-fit <%= order.payment_method === 'ABA_KHQR' || order.payment_method === 'QR' ? 'bg-blue-100 text-blue-600 dark:bg-blue-900/40 dark:text-blue-400' : 'bg-green-100 text-green-600 dark:bg-green-900/40 dark:text-green-400' %>">
+                                            <%= order.payment_method %>
+                                        </span>
+                                        <span class="text-[10px] font-bold uppercase tracking-wider <%= order.payment_status === 'PAID' ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400' %>">
+                                            <%= order.payment_status || 'UNPAID' %>
+                                        </span>
+                                    </div>
                                 </td>
 
                                 <td class="p-5 font-bold text-gray-800 dark:text-white">
@@ -88,7 +93,11 @@
                                 </td>
 
                                 <td class="p-5 text-right">
-                                    <% if (order.status === 'Pending') { %>
+                                    <% if (order.order_channel === 'online' && order.payment_status !== 'PAID' && order.status !== 'Cancelled') { %>
+                                        <a href="/payment/<%= order.id %>" class="inline-block px-3 py-1.5 bg-amber-500 hover:bg-amber-600 text-white rounded-lg text-xs font-bold transition shadow-sm">
+                                            Pay / Check KHQR
+                                        </a>
+                                    <% } else if (order.status === 'Pending') { %>
                                         <form action="/orders/request-cancel/<%= order.id %>" method="POST" onsubmit="return confirm('Are you sure you want to cancel this order?');">
                                             <button type="submit" class="px-3 py-1.5 bg-red-50 dark:bg-red-900/30 text-red-600 dark:text-red-400 rounded-lg hover:bg-red-100 dark:hover:bg-red-900/50 text-xs font-bold transition shadow-sm border border-red-100 dark:border-red-800">
                                                 Request Cancel
