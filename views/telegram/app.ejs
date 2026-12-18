@@ -962,9 +962,6 @@
       }
 
       function showStore(bootRes) {
-        if (tg?.isVersionAtLeast?.('8.0') && !tg.isFullscreen) {
-          try { tg.requestFullscreen?.(); } catch { /* Keep the expanded view. */ }
-        }
 
         state.categories = bootRes.data.categories || [];
         state.products = bootRes.data.products || [];
