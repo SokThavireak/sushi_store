@@ -121,11 +121,11 @@
         );
         z-index: 30;
         pointer-events: none;
-        animation: authDividerDraw 320ms var(--auth-ease) 40ms both;
+        animation: authDividerDraw 1200ms var(--auth-ease) 150ms both;
       }
 
       .auth-brand {
-        animation: authWordmarkIn 260ms var(--auth-ease) 0ms both;
+        animation: authWordmarkIn 900ms var(--auth-ease) 0ms both;
       }
 
       .auth-panel-left {
@@ -135,7 +135,7 @@
         flex-direction: column;
         justify-content: center;
         min-height: 560px;
-        animation: authPanelLeftIn 340ms var(--auth-ease) 60ms both;
+        animation: authPanelLeftIn 1250ms var(--auth-ease) 200ms both;
       }
 
       .auth-panel-right {
@@ -148,7 +148,7 @@
         text-align: center;
         padding: 44px;
         min-height: 560px;
-        animation: authPanelRightIn 340ms var(--auth-ease) 110ms both;
+        animation: authPanelRightIn 1250ms var(--auth-ease) 350ms both;
       }
 
       .auth-view[hidden] {
@@ -159,7 +159,7 @@
         will-change: opacity, transform;
       }
 
-      /* Entrance keyframes (complete within 450ms: 110ms + 340ms = 450ms) */
+      /* Entrance keyframes (complete at 1.6s: 350ms + 1250ms = 1600ms) */
       @keyframes authWordmarkIn {
         from { opacity: 0; }
         to { opacity: 1; }
@@ -279,7 +279,7 @@
 
         .auth-panel-left {
           min-height: 540px;
-          animation: authPanelMobileIn 320ms var(--auth-ease) 60ms both;
+          animation: authPanelMobileIn 1400ms var(--auth-ease) 200ms both;
         }
 
         .mobile-toggle {
