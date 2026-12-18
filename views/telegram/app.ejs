@@ -67,7 +67,7 @@
 
   <!-- Sticky Header -->
   <header class="sticky top-0 z-30 bg-[#0B0C10]/95 backdrop-blur-md border-b border-white/10 px-4 py-3.5">
-    <div class="max-w-md mx-auto flex items-center justify-between gap-3">
+    <div class="max-w-4xl mx-auto flex items-center justify-between gap-3">
       <div>
         <span class="font-cinzel text-base tracking-[0.26em] text-[#F5F5F0] block leading-none">MURAKAMI</span>
         <span class="text-[9px] uppercase tracking-[0.26em] text-gold block mt-1">Telegram Pickup Atelier</span>
@@ -83,7 +83,7 @@
   <!-- Toast Banner -->
   <div id="tg-toast" role="status" aria-live="polite" class="fixed top-16 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-md hidden px-4 py-3 bg-[#181A22] border border-gold/50 text-xs text-sand shadow-2xl"></div>
 
-  <main class="max-w-md mx-auto px-4 pt-4">
+  <main class="max-w-4xl mx-auto px-4 pt-4">
     <section id="tg-login" class="max-w-sm mx-auto pt-5 pb-8">
       <h1 class="font-serif text-4xl text-center">Customer login</h1>
       <p class="text-sm text-sand-muted text-center mt-2 mb-6">Sign in to see your cart and pickup orders.</p>
@@ -126,11 +126,11 @@
       </div>
 
       <div id="menu-categories" class="flex gap-2 overflow-x-auto no-scrollbar pb-1"></div>
-      <div id="menu-grid" class="grid grid-cols-1 gap-3"></div>
+      <div id="menu-grid" class="space-y-9"></div>
     </section>
 
     <!-- TAB 2: CART -->
-    <section id="view-cart" class="hidden space-y-4" aria-label="Cart">
+    <section id="view-cart" class="hidden max-w-md mx-auto space-y-4" aria-label="Cart">
       <div class="flex items-baseline justify-between border-b border-white/10 pb-3">
         <div>
           <span class="text-[10px] uppercase tracking-[0.26em] text-gold block">Pickup Bag</span>
@@ -181,7 +181,7 @@
     </section>
 
     <!-- TAB 3: PAYMENT -->
-    <section id="view-payment" class="hidden space-y-4" aria-label="Payment">
+    <section id="view-payment" class="hidden max-w-md mx-auto space-y-4" aria-label="Payment">
       <div id="payment-empty" class="bg-[#12141A] border border-white/10 p-6 text-center space-y-3">
         <i class="fa-solid fa-qrcode text-gold text-2xl"></i>
         <h2 class="font-serif text-2xl uppercase tracking-[0.06em] text-white">No Active Payment</h2>
@@ -251,7 +251,7 @@
     </section>
 
     <!-- TAB 4: MY ORDERS -->
-    <section id="view-orders" class="hidden space-y-4" aria-label="My Orders">
+    <section id="view-orders" class="hidden max-w-md mx-auto space-y-4" aria-label="My Orders">
       <div class="flex items-baseline justify-between border-b border-white/10 pb-3">
         <div>
           <span class="text-[10px] uppercase tracking-[0.26em] text-gold block">Order Archive</span>
@@ -267,7 +267,7 @@
 
   <!-- Fixed Bottom Navigation -->
   <nav id="tg-nav" class="hidden fixed bottom-0 inset-x-0 z-40 bg-[#12141A]/95 backdrop-blur-md border-t border-white/10" aria-label="Telegram Mini App navigation">
-    <div class="max-w-md mx-auto grid grid-cols-4 text-center">
+    <div class="max-w-4xl mx-auto grid grid-cols-4 text-center">
       <button type="button" class="tg-tab-btn relative py-3 text-sand-muted flex flex-col items-center gap-1" data-tab="menu" aria-selected="true">
         <span class="tg-tab-indicator opacity-0 absolute top-0 inset-x-4 h-[2px] bg-gold transition-opacity"></span>
         <i class="fa-solid fa-utensils text-sm"></i>
@@ -432,6 +432,39 @@
         });
       }
 
+      function dishCard(p) {
+        const qty = getCartQty(p.id);
+        const name = escapeHtml(p.name);
+        const image = escapeHtml(p.imageUrl || 'https://images.unsplash.com/photo-1579584425555-c3ce17fd4351?q=80&w=800');
+        const action = qty > 0
+          ? `<div class="inline-flex items-center border border-gold/50 text-gold">
+               <button type="button" data-dec-id="${p.id}" aria-label="Remove one ${name}" class="w-11 h-11">−</button>
+               <span class="text-sm text-sand">${qty}</span>
+               <button type="button" data-inc-id="${p.id}" aria-label="Add one ${name}" class="w-11 h-11">+</button>
+             </div>`
+          : `<button type="button" data-add-id="${p.id}" aria-label="Order ${name}" class="h-11 px-4 border border-white/15 text-gold text-xs uppercase tracking-[0.18em] hover:bg-gold hover:text-canvas transition-colors">+ Order</button>`;
+        return `<article class="dish-card group flex flex-col min-w-0 bg-canvas-card border border-white/5 hover:border-gold/40 transition-colors">
+          <div class="relative aspect-[4/3] overflow-hidden bg-black/60">
+            <img src="${image}" alt="${name}" loading="lazy" class="w-full h-full object-cover">
+            <div class="absolute inset-0 bg-gradient-to-t from-canvas-card via-transparent to-black/30"></div>
+            ${p.isBestSeller ? '<span class="absolute top-4 left-4 px-2.5 py-1 border border-gold/40 backdrop-blur-md bg-black/40 text-gold-light text-[10px] uppercase tracking-[0.2em]">Signature</span>' : ''}
+          </div>
+          <div class="flex flex-1 flex-col justify-between p-5 md:p-7 gap-6">
+            <div>
+              <div class="flex items-baseline justify-between gap-3 font-serif">
+                <h3 class="min-w-0 break-words text-xl md:text-2xl tracking-[0.05em] uppercase leading-tight group-hover:text-gold">${name}</h3>
+                <span class="shrink-0 text-xl text-gold">$${Number(p.price).toFixed(2)}</span>
+              </div>
+              ${p.description ? `<p class="mt-3 font-serif italic text-base leading-snug text-sand-muted">${escapeHtml(p.description)}</p>` : ''}
+            </div>
+            <div class="flex items-center justify-between gap-2 border-t border-white/10 pt-4">
+              <span class="text-[10px] uppercase tracking-[0.2em] text-sand-muted">Portion Servie</span>
+              ${action}
+            </div>
+          </div>
+        </article>`;
+      }
+
       function renderMenu() {
         const grid = document.getElementById('menu-grid');
         if (!grid) return;
@@ -447,31 +480,22 @@
           return;
         }
 
-        grid.innerHTML = filtered
-          .map((p) => {
-            const qty = getCartQty(p.id);
-            const actionHtml =
-              qty > 0
-                ? `<div class="inline-flex items-center border border-gold/60 bg-[#181A22]">
-                     <button type="button" data-dec-id="${p.id}" class="px-2.5 py-1 text-xs text-gold">−</button>
-                     <span class="px-2.5 text-xs font-semibold text-sand">${qty}</span>
-                     <button type="button" data-inc-id="${p.id}" class="px-2.5 py-1 text-xs text-gold">+</button>
-                   </div>`
-                : `<button type="button" data-add-id="${p.id}" class="px-3.5 py-1.5 border border-gold/60 text-gold text-[10px] uppercase tracking-[0.18em] hover:bg-gold hover:text-[#0B0C10]">+ Add</button>`;
-
-            return `<article class="bg-[#12141A] border border-white/10 p-3 flex items-center gap-3">
-              ${p.imageUrl ? `<img src="${escapeHtml(p.imageUrl)}" alt="${escapeHtml(p.name)}" class="w-16 h-16 object-cover border border-white/10 shrink-0" loading="lazy" />` : ''}
-              <div class="flex-1 min-w-0">
-                <span class="text-[9px] uppercase tracking-[0.2em] text-gold block">${escapeHtml(p.category || 'Atelier')}</span>
-                <h3 class="font-serif text-lg text-white leading-tight truncate">${escapeHtml(p.name)}</h3>
-                <div class="mt-2 flex items-center justify-between gap-2">
-                  <span class="text-xs font-semibold text-gold">$${Number(p.price).toFixed(2)}</span>
-                  ${actionHtml}
-                </div>
-              </div>
-            </article>`;
-          })
-          .join('');
+        const groups = new Map();
+        for (const product of filtered) {
+          const category = product.category || 'Atelier';
+          if (!groups.has(category)) groups.set(category, []);
+          groups.get(category).push(product);
+        }
+        grid.innerHTML = Array.from(groups, ([category, dishes]) => `
+          <section>
+            <div class="flex items-baseline gap-4 border-b border-white/10 pb-3 mb-5">
+              <h2 class="font-serif text-2xl sm:text-3xl tracking-[0.1em] uppercase text-white">${escapeHtml(category)}</h2>
+              <span class="font-serif text-sm italic text-gold shrink-0">${dishes.length} ${dishes.length === 1 ? 'creation' : 'creations'}</span>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-5 md:gap-8">
+              ${dishes.map(dishCard).join('')}
+            </div>
+          </section>`).join('');
 
         grid.querySelectorAll('[data-add-id]').forEach((btn) => {
           btn.addEventListener('click', () => addToCart(Number(btn.getAttribute('data-add-id'))));

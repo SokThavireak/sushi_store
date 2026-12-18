@@ -384,7 +384,10 @@ export const getTelegramBootstrap = async (req, res) => {
     const env = req.env || process.env;
 
     const [productsRes, categoriesRes, locationsRes, cart, activeOrder] = await Promise.all([
-      pool.query("SELECT id, name, category, price, image_url, is_best_seller FROM products ORDER BY id ASC"),
+      // Older catalogs have no description column.
+      pool.query(`SELECT id, name, category, price, image_url, is_best_seller,
+                         to_jsonb(products)->>'description' AS description
+                  FROM products ORDER BY id ASC`),
       pool.query("SELECT id, name FROM categories ORDER BY id ASC"),
       pool.query("SELECT id, name, address, status FROM locations WHERE status = 'Open' ORDER BY id ASC"),
       loadCustomerCart(pool, req.tgUser.id),
@@ -403,6 +406,7 @@ export const getTelegramBootstrap = async (req, res) => {
         price: Number(Number(p.price).toFixed(2)),
         imageUrl: p.image_url || null,
         isBestSeller: Boolean(p.is_best_seller),
+        description: p.description || null,
       })),
       locations: locationsRes.rows,
       cart,

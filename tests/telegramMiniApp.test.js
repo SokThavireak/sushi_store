@@ -132,6 +132,7 @@ test("Mini App email login requires signed Telegram data and a customer password
   const boot = createMockRes();
   await getTelegramBootstrap(req, boot);
   assert.ok(boot.body.products.length);
+  assert.match(boot.body.products[0].description, /Atlantic salmon/);
   assert.equal(boot.body.customer.id, 3);
   const customer = (await pool.query("SELECT * FROM users WHERE id = $1", [3])).rows[0];
   assert.equal(customer.telegram_user_id, undefined);
@@ -284,7 +285,7 @@ function createTelegramFixtureDb() {
         return { rows, rowCount: rows.length };
       }
 
-      if (upper.startsWith("SELECT ID, NAME, CATEGORY, PRICE, IMAGE_URL, IS_BEST_SELLER FROM PRODUCTS")) {
+      if (upper.startsWith("SELECT ID, NAME, CATEGORY, PRICE, IMAGE_URL, IS_BEST_SELLER") && upper.includes("FROM PRODUCTS")) {
         return { rows: [...working.products], rowCount: working.products.length };
       }
       if (upper.startsWith("SELECT ID, NAME FROM CATEGORIES")) {
