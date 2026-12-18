@@ -6,8 +6,21 @@ import crypto from "crypto";
  * Protects against Clickjacking, MIME-sniffing, XSS, and Information Leakage.
  */
 export function secureHeaders(req, res, next) {
-  // Prevent clickjacking on checkout and POS pages
-  res.setHeader("X-Frame-Options", "SAMEORIGIN");
+  const reqPath = String(req.path || "");
+  const isTelegramMiniApp = reqPath === "/tg" || reqPath === "/telegram";
+
+  if (isTelegramMiniApp) {
+    // Telegram Web/Desktop embeds Mini Apps inside an iframe on telegram.org;
+    // omit X-Frame-Options and restrict framing strictly to Telegram origins via CSP.
+    res.removeHeader("X-Frame-Options");
+    res.setHeader(
+      "Content-Security-Policy",
+      "frame-ancestors 'self' https://web.telegram.org https://*.telegram.org https://t.me"
+    );
+  } else {
+    // Prevent clickjacking on checkout and POS pages
+    res.setHeader("X-Frame-Options", "SAMEORIGIN");
+  }
   
   // Prevent MIME type sniffing
   res.setHeader("X-Content-Type-Options", "nosniff");
