@@ -10,6 +10,7 @@ export const TELEGRAM_API_BASE_URL = "https://api.telegram.org";
  */
 export function getTelegramConfig(env = process.env) {
   const botToken = String(env.TELEGRAM_BOT_TOKEN || "").trim();
+  const botUsername = String(env.TELEGRAM_BOT_USERNAME || "").trim().replace(/^@/, "");
   const webhookSecret = String(env.TELEGRAM_WEBHOOK_SECRET || "").trim();
   const baseUrl = String(env.BASE_URL || "").trim().replace(/\/+$/, "");
   const rawMiniAppUrl = String(env.TELEGRAM_MINI_APP_URL || "").trim();
@@ -25,6 +26,7 @@ export function getTelegramConfig(env = process.env) {
 
   return {
     botToken,
+    botUsername,
     webhookSecret,
     miniAppUrl,
     maxAgeSeconds,
@@ -348,11 +350,48 @@ export function buildStartCommandReply({ chatId, miniAppUrl }) {
 }
 
 /**
+ * Generate a one-time deep-link token so an authenticated website customer can link
+ * their Telegram chat via https://t.me/<bot>?start=link_<token>.
+ */
+export async function createTelegramLinkToken({ pool, userId, env = process.env }) {
+  if (!pool || pool.isMock) {
+    return { ok: false, statusCode: 503, error: "Telegram account linking requires durable storage." };
+  }
+  const cfg = getTelegramConfig(env);
+  const token = crypto.randomBytes(18).toString("hex");
+  const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
+
+  await pool.query(
+    `UPDATE users
+     SET telegram_link_token = $1,
+         telegram_link_expires_at = $2
+     WHERE id = $3`,
+    [token, expiresAt, userId]
+  );
+
+  const deepLinkUrl = cfg.botUsername
+    ? `https://t.me/${cfg.botUsername}?start=link_${token}`
+    : null;
+
+  return {
+    ok: true,
+    statusCode: 200,
+    token,
+    botUsername: cfg.botUsername || null,
+    deepLinkUrl,
+    startCommand: `/start link_${token}`,
+    expiresAt: expiresAt.toISOString(),
+  };
+}
+
+/**
  * Handle an incoming Telegram Bot webhook update.
- * Responds to /start in private chats with an "Order Sushi" web_app button.
+ * - Supports `/start link_<token>` in private chats to link a website customer's Telegram chat.
+ * - Responds to `/start` in private chats with an "Order Sushi" web_app button.
  */
 export async function handleTelegramUpdate({
   update,
+  pool = null,
   env = process.env,
   fetchImpl = fetch,
 }) {
@@ -362,7 +401,8 @@ export async function handleTelegramUpdate({
   }
 
   const text = String(message.text || "").trim();
-  if (!/^\/start(?:@\w+)?(?:\s|$)/i.test(text)) {
+  const startMatch = text.match(/^\/start(?:@\w+)?(?:\s+(\S+))?$/i);
+  if (!startMatch) {
     return { handled: false, reason: "ignored_non_start_command" };
   }
 
@@ -375,6 +415,56 @@ export async function handleTelegramUpdate({
       error: "TELEGRAM_BOT_TOKEN is not configured.",
     };
   }
+
+  const startArg = startMatch[1] ? String(startMatch[1]).trim() : "";
+  if (startArg.startsWith("link_") && pool && !pool.isMock) {
+    const linkToken = startArg.slice(5);
+    const tgUserId = Number(message.from?.id);
+    const tgChatId = Number(message.chat.id);
+    const tgUsername = message.from?.username ? String(message.from.username).slice(0, 100) : null;
+    const displayName = [message.from?.first_name, message.from?.last_name]
+      .filter(Boolean)
+      .join(" ")
+      .trim() || tgUsername || `Guest ${tgUserId}`;
+
+    const linkRes = await pool.query(
+      `UPDATE users
+       SET telegram_user_id = $1,
+           telegram_chat_id = $2,
+           telegram_username = $3,
+           telegram_display_name = $4,
+           telegram_link_token = NULL,
+           telegram_link_expires_at = NULL
+       WHERE telegram_link_token = $5
+         AND (telegram_link_expires_at IS NULL OR telegram_link_expires_at > NOW())
+       RETURNING id, email, telegram_user_id, telegram_chat_id`,
+      [tgUserId, tgChatId, tgUsername, displayName, linkToken]
+    );
+
+    const linked = linkRes.rows.length > 0;
+    const replyText = linked
+      ? "Your Telegram chat is now connected to Murakami Sushi. You will receive payment receipts and branch confirmations here."
+      : "This Telegram connection link is invalid or has expired. Please request a new Connect Telegram link from the checkout page.";
+
+    const apiResult = await callTelegramBotApi(
+      "sendMessage",
+      {
+        chat_id: tgChatId,
+        text: replyText,
+      },
+      { botToken: cfg.botToken, fetchImpl }
+    );
+
+    return {
+      handled: true,
+      command: "/start link",
+      linked,
+      userId: linked ? linkRes.rows[0].id : null,
+      chatId: tgChatId,
+      telegramResult: apiResult,
+    };
+  }
+
   if (!cfg.hasHttpsMiniAppUrl) {
     return {
       handled: false,

@@ -173,6 +173,7 @@ export const handleTelegramWebhook = async (req, res) => {
 
     const result = await handleTelegramUpdate({
       update: req.body,
+      pool: req.pool || null,
       env,
       ...(req.fetchImpl ? { fetchImpl: req.fetchImpl } : {}),
     });

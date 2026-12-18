@@ -8,26 +8,40 @@ import {
   getAbaConfig,
   normalizeAmount,
 } from "./abaPayment.js";
+import {
+  DEFAULT_STORE_TIMEZONE,
+  normalizePhoneNumber,
+  validateRequestedTimeForBranch,
+} from "./branchSchedule.js";
+import {
+  NOTIFICATION_TYPES,
+  buildPaymentReceiptMessage,
+  buildStoreConfirmationMessage,
+  enqueueAndSendOrderNotification,
+} from "./telegramNotifications.js";
 import { logAuditEvent } from "../middleware/security.js";
 
 export const STAFF_ROLES = ["admin", "manager", "store_manager", "staff", "cashier"];
 export const ONLINE_PAYMENT_METHOD = "ABA_KHQR";
+export const DELIVERY_FULFILLMENT_STATUSES = ["Preparing", "Out for delivery", "Delivered"];
+export const PICKUP_FULFILLMENT_STATUSES = ["Preparing", "Ready for pickup", "Collected"];
 
 /**
- * SQL predicate that excludes unpaid / unreleased online orders from staff preparation queues.
+ * SQL predicate that excludes unpaid / unreleased online orders from staff queues,
+ * while including paid online orders waiting in the branch's cashier confirmation queue.
  */
 export const STAFF_VISIBLE_ORDER_SQL =
-  "NOT (o.order_channel = 'online' AND (o.payment_status IS DISTINCT FROM 'PAID' OR o.released_to_kitchen_at IS NULL))";
+  "NOT (o.order_channel = 'online' AND (o.payment_status IS DISTINCT FROM 'PAID' OR (o.released_to_kitchen_at IS NULL AND o.status IS DISTINCT FROM 'Awaiting Confirmation')))";
 
 export const STAFF_VISIBLE_ORDER_UNALIASED_SQL =
-  "NOT (order_channel = 'online' AND (payment_status IS DISTINCT FROM 'PAID' OR released_to_kitchen_at IS NULL))";
+  "NOT (order_channel = 'online' AND (payment_status IS DISTINCT FROM 'PAID' OR (released_to_kitchen_at IS NULL AND status IS DISTINCT FROM 'Awaiting Confirmation')))";
 
 /**
  * SQL predicate identifying paid online orders that were never released to the kitchen
  * (for example, cancelled while ABA verification was in flight) and require staff reconciliation.
  */
 export const STAFF_RECONCILIATION_ORDER_SQL =
-  "(o.order_channel = 'online' AND o.payment_status = 'PAID' AND o.released_to_kitchen_at IS NULL)";
+  "(o.order_channel = 'online' AND o.payment_status = 'PAID' AND o.released_to_kitchen_at IS NULL AND o.status IN ('Cancelled', 'Refunded'))";
 
 export const NON_RELEASABLE_ORDER_STATUSES = ["Cancelled", "Refunded"];
 
@@ -35,10 +49,26 @@ export const NON_RELEASABLE_ORDER_STATUSES = ["Cancelled", "Refunded"];
  * Fetch active staff preparation queue orders (excluding unpaid/unreleased online orders)
  * alongside paid online orders requiring staff reconciliation (never released to kitchen).
  */
-export async function fetchStaffOrdersAndReconciliation(db, query = {}) {
+export async function fetchStaffOrdersAndReconciliation(db, query = {}, actor = null) {
   let ordersSql = `SELECT o.*, u.email, l.address AS location_address FROM orders o LEFT JOIN users u ON o.user_id = u.id LEFT JOIN locations l ON o.pickup_location = l.name WHERE ${STAFF_VISIBLE_ORDER_SQL}`;
   const params = [];
   let paramIdx = 1;
+
+  // Scope branch-bound cashiers/store_managers/staff to their assigned branch
+  let branchScopeName = null;
+  if (
+    actor &&
+    ["cashier", "store_manager", "staff"].includes(String(actor.role || "").toLowerCase()) &&
+    actor.assigned_location_id
+  ) {
+    const locLookup = await db.query("SELECT name FROM locations WHERE id = $1", [
+      actor.assigned_location_id,
+    ]);
+    if (locLookup.rows.length > 0) {
+      branchScopeName = locLookup.rows[0].name;
+    }
+  }
+
   if (query.status) {
     ordersSql += ` AND o.status = $${paramIdx++}`;
     params.push(query.status);
@@ -47,11 +77,14 @@ export async function fetchStaffOrdersAndReconciliation(db, query = {}) {
     ordersSql += ` AND DATE(o.created_at) = $${paramIdx++}`;
     params.push(query.date);
   }
-  if (query.location) {
+  if (branchScopeName) {
+    ordersSql += ` AND o.pickup_location = $${paramIdx++}`;
+    params.push(branchScopeName);
+  } else if (query.location) {
     ordersSql += ` AND o.pickup_location = $${paramIdx++}`;
     params.push(query.location);
   }
-  ordersSql += ` ORDER BY CASE WHEN o.status LIKE '%Requested%' THEN 0 ELSE 1 END, o.created_at DESC`;
+  ordersSql += ` ORDER BY CASE WHEN o.status = 'Awaiting Confirmation' THEN 0 WHEN o.status LIKE '%Requested%' THEN 1 ELSE 2 END, o.created_at DESC`;
 
   const result = await db.query(ordersSql, params);
   const locResult = await db.query("SELECT * FROM locations ORDER BY name ASC");
@@ -145,8 +178,46 @@ export function isOrderPaidNeedingReconciliation(order) {
   return (
     isOnlineOrder(order) &&
     isOrderPaymentSettled(order) &&
-    !order.released_to_kitchen_at
+    !order.released_to_kitchen_at &&
+    !isOrderEligibleForKitchenRelease(order)
   );
+}
+
+export function isOrderAwaitingCashierConfirmation(order) {
+  if (!order) return false;
+  return (
+    isOnlineOrder(order) &&
+    isOrderPaymentSettled(order) &&
+    !order.released_to_kitchen_at &&
+    String(order.status || "") === "Awaiting Confirmation"
+  );
+}
+
+/**
+ * Validate fulfillment-type-specific status transitions:
+ * - Delivery: Preparing -> Out for delivery -> Delivered
+ * - Self-pickup: Preparing -> Ready for pickup -> Collected
+ */
+export function validateFulfillmentStatusForOrder(order, nextStatus) {
+  if (!nextStatus) return { allowed: true };
+  const target = String(nextStatus).trim();
+  const fulfillment = String(order?.fulfillment_type || "pickup").toLowerCase();
+
+  if (fulfillment === "pickup" && (target === "Out for delivery" || target === "Delivered")) {
+    return {
+      allowed: false,
+      statusCode: 400,
+      error: `Self-pickup orders cannot transition to '${target}'. Use Preparing → Ready for pickup → Collected.`,
+    };
+  }
+  if (fulfillment === "delivery" && (target === "Ready for pickup" || target === "Collected")) {
+    return {
+      allowed: false,
+      statusCode: 400,
+      error: `Delivery orders cannot transition to '${target}'. Use Preparing → Out for delivery → Delivered.`,
+    };
+  }
+  return { allowed: true };
 }
 
 /**
@@ -194,6 +265,19 @@ export function validateStaffOrderMutation(order, { nextStatus, nextPaymentMetho
             "Paid cancelled online orders cannot be released to kitchen preparation; reconcile or mark Refunded instead.",
         };
       }
+    } else if (isOrderAwaitingCashierConfirmation(order)) {
+      if (
+        nextStatus !== undefined &&
+        nextStatus !== null &&
+        String(nextStatus) !== "Cancelled" &&
+        String(nextStatus) !== "Awaiting Confirmation"
+      ) {
+        return {
+          allowed: false,
+          statusCode: 409,
+          error: "Paid orders awaiting confirmation must be confirmed by an authorized branch cashier first.",
+        };
+      }
     } else if (!isOrderPaidAndReleased(order)) {
       if (nextStatus !== undefined && nextStatus !== null && String(nextStatus) !== "Cancelled" && String(nextStatus) !== "Awaiting Payment") {
         return {
@@ -202,6 +286,11 @@ export function validateStaffOrderMutation(order, { nextStatus, nextPaymentMetho
           error: "Unpaid online orders cannot be marked paid or released to preparation without verified ABA PayWay settlement.",
         };
       }
+    }
+
+    const fulfillmentCheck = validateFulfillmentStatusForOrder(order, nextStatus);
+    if (!fulfillmentCheck.allowed) {
+      return fulfillmentCheck;
     }
   }
 
@@ -464,6 +553,7 @@ export async function createOrderFromCart({
   body = {},
   ip = "unknown",
   env = process.env,
+  now = new Date(),
   abaClient = { generateAbaKhqr },
   auditLogger = logAuditEvent,
 }) {
@@ -580,7 +670,79 @@ export async function createOrderFromCart({
         if (!pickupLocation) {
           await client.query("ROLLBACK");
           inTransaction = false;
-          return { statusCode: 400, payload: { error: "Please select a pickup location." } };
+          return { statusCode: 400, payload: { error: "Please select a branch." } };
+        }
+
+        // Website ordering workflow fields (phone, delivery/pickup, branch opening-hours validation)
+        const isWebsiteOrderingFlow = Boolean(
+          body.requires_cashier_confirmation ||
+          body.fulfillment_type !== undefined ||
+          body.requested_time !== undefined ||
+          body.customer_phone !== undefined
+        );
+
+        let fulfillmentType = "pickup";
+        let deliveryLocation = null;
+        let customerPhone = null;
+        let requestedTimeIso = null;
+        let requestedTimeLocal = null;
+
+        if (isWebsiteOrderingFlow) {
+          const phoneCheck = normalizePhoneNumber(body.customer_phone);
+          if (!phoneCheck.valid) {
+            await client.query("ROLLBACK");
+            inTransaction = false;
+            return {
+              statusCode: 400,
+              payload: { error: phoneCheck.error, code: "INVALID_PHONE" },
+            };
+          }
+          customerPhone = phoneCheck.phone;
+
+          const rawFulfillment = String(body.fulfillment_type || "pickup").trim().toLowerCase();
+          if (rawFulfillment !== "delivery" && rawFulfillment !== "pickup") {
+            await client.query("ROLLBACK");
+            inTransaction = false;
+            return {
+              statusCode: 400,
+              payload: { error: "Fulfillment type must be either 'delivery' or 'pickup'.", code: "INVALID_FULFILLMENT_TYPE" },
+            };
+          }
+          fulfillmentType = rawFulfillment;
+
+          if (fulfillmentType === "delivery") {
+            deliveryLocation = String(body.delivery_location || "").trim();
+            if (deliveryLocation.length < 5) {
+              await client.query("ROLLBACK");
+              inTransaction = false;
+              return {
+                statusCode: 400,
+                payload: { error: "Please enter a complete delivery address.", code: "DELIVERY_LOCATION_REQUIRED" },
+              };
+            }
+          }
+
+          const branchRes = await client.query(
+            "SELECT id, name, address, status, hours_mon_fri, hours_sat_sun FROM locations WHERE name = $1 LIMIT 1",
+            [pickupLocation]
+          );
+          const branch = branchRes.rows[0] || null;
+          const scheduleCheck = validateRequestedTimeForBranch({
+            location: branch,
+            requestedTime: body.requested_time,
+            now,
+            timeZone: env.STORE_TIMEZONE || DEFAULT_STORE_TIMEZONE,
+          });
+          if (!scheduleCheck.valid) {
+            await client.query("ROLLBACK");
+            inTransaction = false;
+            return {
+              statusCode: 400,
+              payload: { error: scheduleCheck.error, code: scheduleCheck.code },
+            };
+          }
+          requestedTimeIso = scheduleCheck.requestedTimeIso;
+          requestedTimeLocal = scheduleCheck.requestedTimeLocal;
         }
 
         const cartRes = await client.query(
@@ -663,15 +825,46 @@ export async function createOrderFromCart({
         }
 
         // Insert unpaid online order (excluded from staff queue until verified PAID)
-        const orderRes = await client.query(
-          `INSERT INTO orders (
-             user_id, total_price, payment_method, pickup_location, status, table_number,
-             order_channel, payment_status, currency, released_to_kitchen_at, checkout_fingerprint
-           )
-           VALUES ($1, $2, $3, $4, 'Awaiting Payment', NULL, 'online', 'PENDING', 'USD', NULL, $5)
-           RETURNING id, total_price, status, payment_status, order_channel, currency`,
-          [user.id, normalizedTotal.numeric, ONLINE_PAYMENT_METHOD, pickupLocation, fingerprint]
-        );
+        const orderRes = isWebsiteOrderingFlow
+          ? await client.query(
+              `INSERT INTO orders (
+                 user_id, total_price, payment_method, pickup_location, status, table_number,
+                 order_channel, payment_status, currency, released_to_kitchen_at, checkout_fingerprint,
+                 fulfillment_type, delivery_location, customer_phone, requested_time, requested_time_local,
+                 requires_cashier_confirmation
+               )
+               VALUES ($1, $2, $3, $4, 'Awaiting Payment', NULL, 'online', 'PENDING', 'USD', NULL, $5, $6, $7, $8, $9, $10, TRUE)
+               RETURNING id, total_price, status, payment_status, order_channel, currency, fulfillment_type, delivery_location, customer_phone, requested_time, requested_time_local, requires_cashier_confirmation`,
+              [
+                user.id,
+                normalizedTotal.numeric,
+                ONLINE_PAYMENT_METHOD,
+                pickupLocation,
+                fingerprint,
+                fulfillmentType,
+                deliveryLocation,
+                customerPhone,
+                requestedTimeIso,
+                requestedTimeLocal,
+              ]
+            )
+          : await client.query(
+              `INSERT INTO orders (
+                 user_id, total_price, payment_method, pickup_location, status, table_number,
+                 order_channel, payment_status, currency, released_to_kitchen_at, checkout_fingerprint
+               )
+               VALUES ($1, $2, $3, $4, 'Awaiting Payment', NULL, 'online', 'PENDING', 'USD', NULL, $5)
+               RETURNING id, total_price, status, payment_status, order_channel, currency`,
+              [user.id, normalizedTotal.numeric, ONLINE_PAYMENT_METHOD, pickupLocation, fingerprint]
+            );
+
+        if (isWebsiteOrderingFlow && customerPhone) {
+          try {
+            await client.query("UPDATE users SET phone = $1 WHERE id = $2", [customerPhone, user.id]);
+          } catch {
+            // Ignore if fixture does not track users.phone
+          }
+        }
 
         const order = orderRes.rows[0];
         for (const item of cartRes.rows) {
@@ -765,6 +958,11 @@ export async function createOrderFromCart({
             paymentMethod: ONLINE_PAYMENT_METHOD,
             paymentStatus: "PENDING",
             orderStatus: "Awaiting Payment",
+            fulfillmentType: order.fulfillment_type || fulfillmentType,
+            deliveryLocation: order.delivery_location || deliveryLocation,
+            customerPhone: order.customer_phone || customerPhone,
+            requestedTimeLocal: order.requested_time_local || requestedTimeLocal,
+            requiresCashierConfirmation: Boolean(order.requires_cashier_confirmation),
             paymentUrl: `/payment/${order.id}`,
             payment: serializePaymentForClient(txInsert.rows[0]),
           },
@@ -864,6 +1062,7 @@ export async function verifyOnlineOrderPayment({
   ip = "unknown",
   env = process.env,
   abaClient = { checkAbaTransaction },
+  fetchImpl = fetch,
   auditLogger = logAuditEvent,
 }) {
   if (!pool || pool.isMock) {
@@ -909,9 +1108,10 @@ export async function verifyOnlineOrderPayment({
 
     const tx = txLookup.rows[0];
 
-    // Idempotent short-circuit if payment is already settled (released or awaiting reconciliation)
+    // Idempotent short-circuit if payment is already settled (released, awaiting confirmation, or reconciliation)
     if (isOrderPaymentSettled(order) && tx.status === "APPROVED") {
       const needsReconciliation = isOrderPaidNeedingReconciliation(order);
+      const awaitingConfirmation = isOrderAwaitingCashierConfirmation(order);
       return {
         statusCode: 200,
         payload: {
@@ -919,6 +1119,7 @@ export async function verifyOnlineOrderPayment({
           paid: true,
           alreadySettled: true,
           newlyReleased: false,
+          awaitingConfirmation,
           needsReconciliation,
           outcome: "APPROVED",
           orderId: order.id,
@@ -994,6 +1195,7 @@ export async function verifyOnlineOrderPayment({
       if (isOrderPaymentSettled(lockedOrder) && lockedTx.status === "APPROVED") {
         await client.query("COMMIT");
         const needsReconciliation = isOrderPaidNeedingReconciliation(lockedOrder);
+        const awaitingConfirmation = isOrderAwaitingCashierConfirmation(lockedOrder);
         return {
           statusCode: 200,
           payload: {
@@ -1001,6 +1203,7 @@ export async function verifyOnlineOrderPayment({
             paid: true,
             alreadySettled: true,
             newlyReleased: false,
+            awaitingConfirmation,
             needsReconciliation,
             outcome: "APPROVED",
             orderId: lockedOrder.id,
@@ -1033,31 +1236,47 @@ export async function verifyOnlineOrderPayment({
           [evaluation.providerStatusCode, evaluation.apv, lockedTx.id]
         );
 
-        // Recheck order eligibility under the DB row lock before releasing to kitchen
+        // Recheck order eligibility under the DB row lock before releasing to kitchen or cashier queue
         const eligibleForRelease = isOrderEligibleForKitchenRelease(lockedOrder);
+        const requiresCashierConfirm = Boolean(lockedOrder.requires_cashier_confirmation);
 
-        const orderUpdateRes = eligibleForRelease
-          ? await client.query(
-              `UPDATE orders
-               SET payment_status = 'PAID',
-                   paid_at = COALESCE(paid_at, NOW()),
-                   released_to_kitchen_at = COALESCE(released_to_kitchen_at, NOW()),
-                   status = CASE WHEN status = 'Awaiting Payment' THEN 'Pending' ELSE status END
-               WHERE id = $1
-                 AND payment_status <> 'PAID'
-                 AND released_to_kitchen_at IS NULL
-                 AND status NOT IN ('Cancelled', 'Refunded')
-               RETURNING *`,
-              [lockedOrder.id]
-            )
-          : await client.query(
-              `UPDATE orders
-               SET payment_status = 'PAID',
-                   paid_at = COALESCE(paid_at, NOW())
-               WHERE id = $1 AND payment_status <> 'PAID'
-               RETURNING *`,
-              [lockedOrder.id]
-            );
+        let orderUpdateRes;
+        if (eligibleForRelease && requiresCashierConfirm) {
+          orderUpdateRes = await client.query(
+            `UPDATE orders
+             SET payment_status = 'PAID',
+                 paid_at = COALESCE(paid_at, NOW()),
+                 status = CASE WHEN status = 'Awaiting Payment' THEN 'Awaiting Confirmation' ELSE status END
+             WHERE id = $1
+               AND payment_status <> 'PAID'
+               AND status NOT IN ('Cancelled', 'Refunded')
+             RETURNING *`,
+            [lockedOrder.id]
+          );
+        } else if (eligibleForRelease) {
+          orderUpdateRes = await client.query(
+            `UPDATE orders
+             SET payment_status = 'PAID',
+                 paid_at = COALESCE(paid_at, NOW()),
+                 released_to_kitchen_at = COALESCE(released_to_kitchen_at, NOW()),
+                 status = CASE WHEN status = 'Awaiting Payment' THEN 'Pending' ELSE status END
+             WHERE id = $1
+               AND payment_status <> 'PAID'
+               AND released_to_kitchen_at IS NULL
+               AND status NOT IN ('Cancelled', 'Refunded')
+             RETURNING *`,
+            [lockedOrder.id]
+          );
+        } else {
+          orderUpdateRes = await client.query(
+            `UPDATE orders
+             SET payment_status = 'PAID',
+                 paid_at = COALESCE(paid_at, NOW())
+             WHERE id = $1 AND payment_status <> 'PAID'
+             RETURNING *`,
+            [lockedOrder.id]
+          );
+        }
 
         await client.query("COMMIT");
 
@@ -1066,10 +1285,36 @@ export async function verifyOnlineOrderPayment({
         const isPaid = isOrderPaymentSettled(updatedOrder);
         const releasedToKitchenAt = updatedOrder.released_to_kitchen_at || null;
         const newlySettled = orderUpdateRes.rows.length > 0;
-        const newlyReleased = eligibleForRelease && newlySettled && Boolean(releasedToKitchenAt);
+        const newlyReleased = eligibleForRelease && !requiresCashierConfirm && newlySettled && Boolean(releasedToKitchenAt);
+        const awaitingConfirmation = isOrderAwaitingCashierConfirmation(updatedOrder);
         const needsReconciliation = isOrderPaidNeedingReconciliation(updatedOrder);
 
-        if (newlyReleased) {
+        let receiptNotification = null;
+        if (newlySettled && awaitingConfirmation) {
+          await auditLogger(pool, {
+            userId: actor ? actor.id : lockedOrder.user_id,
+            role: actor ? actor.role : "system",
+            action: "ABA_KHQR_PAYMENT_VERIFIED_AWAITING_CONFIRMATION",
+            targetType: "ORDER",
+            targetId: lockedOrder.id,
+            details: {
+              tranId: lockedTx.tran_id,
+              amount: Number(lockedTx.amount).toFixed(2),
+              currency: lockedTx.currency,
+              apv: evaluation.apv,
+              branch: updatedOrder.pickup_location,
+            },
+            ip,
+          });
+          receiptNotification = await enqueueAndSendOrderNotification({
+            pool,
+            order: updatedOrder,
+            notificationType: NOTIFICATION_TYPES.PAYMENT_RECEIPT,
+            text: buildPaymentReceiptMessage(updatedOrder, updatedTx),
+            env,
+            fetchImpl,
+          });
+        } else if (newlyReleased) {
           await auditLogger(pool, {
             userId: actor ? actor.id : lockedOrder.user_id,
             role: actor ? actor.role : "system",
@@ -1109,18 +1354,25 @@ export async function verifyOnlineOrderPayment({
             paid: isPaid,
             alreadySettled: !newlySettled,
             newlyReleased,
+            awaitingConfirmation,
             needsReconciliation,
             outcome: "APPROVED",
             orderId: updatedOrder.id,
             paymentStatus: updatedOrder.payment_status,
             orderStatus: updatedOrder.status,
             releasedToKitchenAt,
+            ...(receiptNotification ? { receiptNotification } : {}),
             ...(needsReconciliation
               ? {
                   message:
                     "Payment was received and recorded against your original reference, but this order was cancelled and was not released to the kitchen. Do not pay again — please contact staff for reconciliation.",
                 }
-              : {}),
+              : awaitingConfirmation
+                ? {
+                    message:
+                      "Payment verified! Your order is in the branch cashier queue awaiting store confirmation.",
+                  }
+                : {}),
             payment: serializePaymentForClient(updatedTx),
           },
         };
@@ -1226,4 +1478,175 @@ export async function verifyOnlineOrderPayment({
       client.release();
     }
   });
+}
+
+/**
+ * Authorized branch cashier confirmation for a paid online order awaiting confirmation.
+ * - Atomically releases the order to preparation (`status = 'Preparing'`, `released_to_kitchen_at = NOW()`).
+ * - Sends a separate store-confirmation Telegram message (idempotent; preserves confirmation if Telegram is down).
+ * - Safe on repeated clicks (`alreadyConfirmed: true`, no duplicate notification).
+ */
+export async function confirmPaidOrderByCashier({
+  pool,
+  orderId,
+  actor,
+  ip = "unknown",
+  env = process.env,
+  fetchImpl = fetch,
+  auditLogger = logAuditEvent,
+}) {
+  if (!actor || !isStaffUser(actor)) {
+    return {
+      ok: false,
+      statusCode: 403,
+      error: "Only authorized staff/cashiers can confirm paid orders.",
+    };
+  }
+  if (!pool || typeof pool.connect !== "function") {
+    return {
+      ok: false,
+      statusCode: 503,
+      error: "Durable storage unavailable for order confirmation.",
+    };
+  }
+
+  const client = await pool.connect();
+  let inTransaction = false;
+  try {
+    await client.query("BEGIN");
+    inTransaction = true;
+
+    const lockedRes = await client.query(
+      "SELECT * FROM orders WHERE id = $1 FOR UPDATE",
+      [orderId]
+    );
+    if (lockedRes.rows.length === 0) {
+      await client.query("ROLLBACK");
+      inTransaction = false;
+      return { ok: false, statusCode: 404, error: "Order not found" };
+    }
+
+    const lockedOrder = lockedRes.rows[0];
+
+    // Enforce branch scope for branch-assigned cashiers/store_managers/staff
+    if (
+      ["cashier", "store_manager", "staff"].includes(String(actor.role || "").toLowerCase()) &&
+      actor.assigned_location_id
+    ) {
+      const locRes = await client.query("SELECT name FROM locations WHERE id = $1", [
+        actor.assigned_location_id,
+      ]);
+      const assignedBranch = locRes.rows[0]?.name || null;
+      if (assignedBranch && lockedOrder.pickup_location && lockedOrder.pickup_location !== assignedBranch) {
+        await client.query("ROLLBACK");
+        inTransaction = false;
+        return {
+          ok: false,
+          statusCode: 403,
+          code: "WRONG_BRANCH",
+          error: `This order belongs to ${lockedOrder.pickup_location}, not your assigned branch (${assignedBranch}).`,
+        };
+      }
+    }
+
+    if (!isOrderPaymentSettled(lockedOrder)) {
+      await client.query("ROLLBACK");
+      inTransaction = false;
+      return {
+        ok: false,
+        statusCode: 403,
+        error: "Unpaid orders cannot be confirmed for preparation.",
+      };
+    }
+
+    if (!isOrderEligibleForKitchenRelease(lockedOrder)) {
+      await client.query("ROLLBACK");
+      inTransaction = false;
+      return {
+        ok: false,
+        statusCode: 409,
+        code: "ORDER_NOT_CONFIRMABLE",
+        error: `Order is already ${lockedOrder.status} and cannot be confirmed.`,
+      };
+    }
+
+    // Idempotent: repeated cashier clicks return 200 without duplicating notification
+    if (lockedOrder.confirmed_at || lockedOrder.released_to_kitchen_at) {
+      await client.query("COMMIT");
+      inTransaction = false;
+      return {
+        ok: true,
+        statusCode: 200,
+        alreadyConfirmed: true,
+        newlyConfirmed: false,
+        order: lockedOrder,
+      };
+    }
+
+    const updateRes = await client.query(
+      `UPDATE orders
+       SET status = 'Preparing',
+           confirmed_at = COALESCE(confirmed_at, NOW()),
+           confirmed_by = $2,
+           released_to_kitchen_at = COALESCE(released_to_kitchen_at, NOW())
+       WHERE id = $1
+         AND payment_status = 'PAID'
+         AND status = 'Awaiting Confirmation'
+       RETURNING *`,
+      [lockedOrder.id, String(actor.id)]
+    );
+
+    await client.query("COMMIT");
+    inTransaction = false;
+
+    const updatedOrder = updateRes.rows[0] || lockedOrder;
+    const newlyConfirmed = updateRes.rows.length > 0;
+
+    let confirmationNotification = null;
+    if (newlyConfirmed) {
+      await auditLogger(pool, {
+        userId: actor.id,
+        role: actor.role,
+        action: "CASHIER_CONFIRM_PAID_ORDER",
+        targetType: "ORDER",
+        targetId: updatedOrder.id,
+        details: {
+          branch: updatedOrder.pickup_location,
+          fulfillmentType: updatedOrder.fulfillment_type || "pickup",
+          requestedTimeLocal: updatedOrder.requested_time_local || null,
+        },
+        ip,
+      });
+
+      confirmationNotification = await enqueueAndSendOrderNotification({
+        pool,
+        order: updatedOrder,
+        notificationType: NOTIFICATION_TYPES.STORE_CONFIRMATION,
+        text: buildStoreConfirmationMessage(updatedOrder),
+        env,
+        fetchImpl,
+      });
+    }
+
+    return {
+      ok: true,
+      statusCode: 200,
+      alreadyConfirmed: !newlyConfirmed,
+      newlyConfirmed,
+      order: updatedOrder,
+      confirmationNotification,
+    };
+  } catch (err) {
+    if (inTransaction) {
+      try {
+        await client.query("ROLLBACK");
+      } catch {
+        // Ignore rollback error
+      }
+    }
+    console.error("[CASHIER_CONFIRM_ERROR]", err.message);
+    return { ok: false, statusCode: 500, error: "Unable to confirm order right now." };
+  } finally {
+    client.release();
+  }
 }

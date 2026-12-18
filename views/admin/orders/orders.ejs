@@ -51,7 +51,13 @@
             <div class="relative">
                 <select name="status" class="w-full bg-gray-50 dark:bg-gray-700 dark:text-white border border-gray-200 dark:border-gray-600 rounded-lg px-4 py-2 appearance-none text-gray-700 focus:outline-none focus:border-indigo-500 transition-colors">
                     <option value="">All Statuses</option>
+                    <option value="Awaiting Confirmation" <%= (typeof query !== 'undefined' && query.status === 'Awaiting Confirmation') ? 'selected' : '' %>>Awaiting Confirmation</option>
                     <option value="Pending" <%= (typeof query !== 'undefined' && query.status === 'Pending') ? 'selected' : '' %>>Pending</option>
+                    <option value="Preparing" <%= (typeof query !== 'undefined' && query.status === 'Preparing') ? 'selected' : '' %>>Preparing</option>
+                    <option value="Out for delivery" <%= (typeof query !== 'undefined' && query.status === 'Out for delivery') ? 'selected' : '' %>>Out for delivery</option>
+                    <option value="Delivered" <%= (typeof query !== 'undefined' && query.status === 'Delivered') ? 'selected' : '' %>>Delivered</option>
+                    <option value="Ready for pickup" <%= (typeof query !== 'undefined' && query.status === 'Ready for pickup') ? 'selected' : '' %>>Ready for pickup</option>
+                    <option value="Collected" <%= (typeof query !== 'undefined' && query.status === 'Collected') ? 'selected' : '' %>>Collected</option>
                     <option value="Processing" <%= (typeof query !== 'undefined' && query.status === 'Processing') ? 'selected' : '' %>>Processing</option>
                     <option value="Completed" <%= (typeof query !== 'undefined' && query.status === 'Completed') ? 'selected' : '' %>>Completed</option>
                     <option value="Cancel Requested" <%= (typeof query !== 'undefined' && query.status === 'Cancel Requested') ? 'selected' : '' %>>Cancel Requested</option>
@@ -205,7 +211,27 @@
                 <td class="p-4 font-bold text-gray-800 dark:text-white"><%= Number(order.total_price).toFixed(2) %> $</td>
                 
                 <td class="p-4">
-                    <% if (order.status === 'Pending') { %>
+                    <% if (order.status === 'Awaiting Confirmation') { %>
+                        <span class="bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300 px-2 py-1 rounded-full text-xs font-bold flex items-center w-fit gap-1">
+                            <i class="fa-solid fa-bell"></i> Paid · Awaiting Confirmation
+                        </span>
+                    <% } else if (order.status === 'Preparing') { %>
+                        <span class="bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-300 px-2 py-1 rounded-full text-xs font-bold flex items-center w-fit gap-1">
+                            <i class="fa-solid fa-fire-burner"></i> Preparing
+                        </span>
+                    <% } else if (order.status === 'Out for delivery') { %>
+                        <span class="bg-indigo-100 text-indigo-800 dark:bg-indigo-900/30 dark:text-indigo-300 px-2 py-1 rounded-full text-xs font-bold flex items-center w-fit gap-1">
+                            <i class="fa-solid fa-motorcycle"></i> Out for delivery
+                        </span>
+                    <% } else if (order.status === 'Ready for pickup') { %>
+                        <span class="bg-teal-100 text-teal-800 dark:bg-teal-900/30 dark:text-teal-300 px-2 py-1 rounded-full text-xs font-bold flex items-center w-fit gap-1">
+                            <i class="fa-solid fa-bag-shopping"></i> Ready for pickup
+                        </span>
+                    <% } else if (order.status === 'Delivered' || order.status === 'Collected') { %>
+                        <span class="bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-300 px-2 py-1 rounded-full text-xs font-bold flex items-center w-fit gap-1">
+                            <i class="fa-solid fa-check-double"></i> <%= order.status %>
+                        </span>
+                    <% } else if (order.status === 'Pending') { %>
                         <span class="bg-yellow-100 text-yellow-800 dark:bg-yellow-900/30 dark:text-yellow-300 px-2 py-1 rounded-full text-xs font-bold flex items-center w-fit gap-1">
                             <i class="fa-regular fa-clock"></i> Pending
                         </span>
@@ -276,6 +302,52 @@
                              </button>
                         </form>
 
+                    <% } else if (order.status === 'Awaiting Confirmation') { %>
+                        <form action="/admin/orders/<%= order.id %>/confirm" method="POST" onsubmit="return confirmAction(event, 'Confirm paid order and release to Preparing?')">
+                            <button type="submit" class="px-3 py-1.5 bg-emerald-600 text-white hover:bg-emerald-700 rounded-lg text-xs font-bold transition shadow-sm">
+                                <i class="fa-solid fa-check mr-1"></i> Confirm Order
+                            </button>
+                        </form>
+                    <% } else if (order.status === 'Preparing' && order.fulfillment_type === 'delivery') { %>
+                        <form action="/admin/orders/<%= order.id %>/status" method="POST">
+                            <input type="hidden" name="_method" value="PATCH">
+                            <input type="hidden" name="status" value="Out for delivery">
+                            <input type="hidden" name="expected_status" value="Preparing">
+                            <input type="hidden" name="expected_payment_status" value="<%= order.payment_status || 'PAID' %>">
+                            <button type="submit" class="px-3 py-1.5 bg-indigo-600 text-white hover:bg-indigo-700 rounded-lg text-xs font-bold transition shadow-sm">
+                                Out for delivery
+                            </button>
+                        </form>
+                    <% } else if (order.status === 'Out for delivery') { %>
+                        <form action="/admin/orders/<%= order.id %>/status" method="POST">
+                            <input type="hidden" name="_method" value="PATCH">
+                            <input type="hidden" name="status" value="Delivered">
+                            <input type="hidden" name="expected_status" value="Out for delivery">
+                            <input type="hidden" name="expected_payment_status" value="<%= order.payment_status || 'PAID' %>">
+                            <button type="submit" class="px-3 py-1.5 bg-green-600 text-white hover:bg-green-700 rounded-lg text-xs font-bold transition shadow-sm">
+                                Mark Delivered
+                            </button>
+                        </form>
+                    <% } else if (order.status === 'Preparing' && order.fulfillment_type === 'pickup') { %>
+                        <form action="/admin/orders/<%= order.id %>/status" method="POST">
+                            <input type="hidden" name="_method" value="PATCH">
+                            <input type="hidden" name="status" value="Ready for pickup">
+                            <input type="hidden" name="expected_status" value="Preparing">
+                            <input type="hidden" name="expected_payment_status" value="<%= order.payment_status || 'PAID' %>">
+                            <button type="submit" class="px-3 py-1.5 bg-teal-600 text-white hover:bg-teal-700 rounded-lg text-xs font-bold transition shadow-sm">
+                                Ready for pickup
+                            </button>
+                        </form>
+                    <% } else if (order.status === 'Ready for pickup') { %>
+                        <form action="/admin/orders/<%= order.id %>/status" method="POST">
+                            <input type="hidden" name="_method" value="PATCH">
+                            <input type="hidden" name="status" value="Collected">
+                            <input type="hidden" name="expected_status" value="Ready for pickup">
+                            <input type="hidden" name="expected_payment_status" value="<%= order.payment_status || 'PAID' %>">
+                            <button type="submit" class="px-3 py-1.5 bg-green-600 text-white hover:bg-green-700 rounded-lg text-xs font-bold transition shadow-sm">
+                                Mark Collected
+                            </button>
+                        </form>
                     <% } else if (order.status === 'Pending') { %>
 
                         <form action="/admin/orders/<%= order.id %>/status" method="POST" onsubmit="return confirmAction(event, 'Approve Order?')">

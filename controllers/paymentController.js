@@ -1,6 +1,7 @@
 import { canAccessOrder } from "../middleware/auth.js";
 import {
   isOnlineOrder,
+  isOrderAwaitingCashierConfirmation,
   isOrderEligibleForKitchenRelease,
   isOrderPaidNeedingReconciliation,
   isOrderPaymentSettled,
@@ -61,6 +62,7 @@ export const renderPaymentPage = async (req, res) => {
       order,
       payment,
       isOnline: isOnlineOrder(order),
+      awaitingConfirmation: isOrderAwaitingCashierConfirmation(order),
       needsReconciliation: isOrderPaidNeedingReconciliation(order),
     });
   } catch (err) {
@@ -113,12 +115,18 @@ export const getOrderPaymentStatus = async (req, res) => {
     return res.json({
       orderId: order.id,
       orderChannel: order.order_channel || "counter",
+      fulfillmentType: order.fulfillment_type || "pickup",
+      pickupLocation: order.pickup_location || null,
+      deliveryLocation: order.delivery_location || null,
+      customerPhone: order.customer_phone || null,
+      requestedTimeLocal: order.requested_time_local || null,
       paymentMethod: order.payment_method,
       paymentStatus: order.payment_status || "UNPAID",
       orderStatus: order.status,
       amount: parseFloat(order.total_price).toFixed(2),
       currency: order.currency || "USD",
       paid: String(order.payment_status || "").toUpperCase() === "PAID",
+      awaitingConfirmation: isOrderAwaitingCashierConfirmation(order),
       releasedToKitchenAt: order.released_to_kitchen_at || null,
       needsReconciliation: isOrderPaidNeedingReconciliation(order),
       payment,

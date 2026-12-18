@@ -7,10 +7,13 @@ import { logAuditEvent } from "../middleware/security.js";
 import {
   STAFF_VISIBLE_ORDER_SQL,
   STAFF_VISIBLE_ORDER_UNALIASED_SQL,
+  confirmPaidOrderByCashier,
   fetchStaffOrdersAndReconciliation,
   updateStaffOrderStatusAtomically,
 } from "../services/paymentWorkflow.js";
 import {
+  confirmAdminOrderApi,
+  retryTelegramNotificationsApi,
   updateAdminOrderStatusApi,
   handleAdminOrderRequestApi,
   updateAdminOrderDetailsApi,
@@ -86,7 +89,7 @@ app.get("/admin/reports", checkAuthenticated, checkRole(["manager", "admin", "st
 app.get("/admin/orders", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff", "cashier"]), async (req, res) => {
   try {
     const db = req.pool || pool;
-    const { orders, reconciliationOrders, locations } = await fetchStaffOrdersAndReconciliation(db, req.query);
+    const { orders, reconciliationOrders, locations } = await fetchStaffOrdersAndReconciliation(db, req.query, req.user);
     res.render("admin/orders/orders", {
       title: "Order Management",
       orders,
@@ -95,6 +98,27 @@ app.get("/admin/orders", checkAuthenticated, checkRole(["manager", "admin", "sto
       locations,
     });
   } catch (err) { res.status(500).send("Server Error"); }
+});
+
+app.post("/admin/orders/:id/confirm", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff", "cashier"]), async (req, res) => {
+  try {
+    const db = req.pool || pool;
+    const result = await confirmPaidOrderByCashier({
+      pool: db,
+      orderId: req.params.id,
+      actor: req.user,
+      ip: req.ip,
+    });
+    if (!result.ok) {
+      return res.status(result.statusCode).send(result.error);
+    }
+    const msg = encodeURIComponent(
+      result.alreadyConfirmed
+        ? `Order ${req.params.id} was already confirmed`
+        : `Order ${req.params.id} confirmed and released to Preparing`
+    );
+    res.redirect(`/admin/orders?msg=${msg}`);
+  } catch (err) { res.status(500).send("Error"); }
 });
 
 app.patch("/admin/orders/:id/status", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff", "cashier"]), async (req, res) => {
@@ -608,9 +632,19 @@ app.get("/api/admin/reports", checkAuthenticated, checkRole(["manager", "admin",
 app.get("/api/admin/orders", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff", "cashier"]), async (req, res) => {
   try {
     const db = req.pool || pool;
-    const { orders, reconciliationOrders, locations } = await fetchStaffOrdersAndReconciliation(db, req.query);
+    const { orders, reconciliationOrders, locations } = await fetchStaffOrdersAndReconciliation(db, req.query, req.user);
     res.json({ orders, reconciliationOrders, locations });
   } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post("/api/admin/orders/:id/confirm", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff", "cashier"]), (req, res) => {
+  req.pool = req.pool || pool;
+  return confirmAdminOrderApi(req, res);
+});
+
+app.post("/api/admin/notifications/retry", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff", "cashier"]), (req, res) => {
+  req.pool = req.pool || pool;
+  return retryTelegramNotificationsApi(req, res);
 });
 
 app.get("/api/admin/orders/edit/:id", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff", "cashier"]), async (req, res) => {

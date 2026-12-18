@@ -1,10 +1,14 @@
 <%
   const isPaidOrder = Boolean(order && String(order.payment_status || '').toUpperCase() === 'PAID');
   const isCancelledOrRefunded = Boolean(order && (order.status === 'Cancelled' || order.status === 'Refunded'));
+  const isAwaitingConfirmation =
+    typeof awaitingConfirmation !== 'undefined'
+      ? Boolean(awaitingConfirmation)
+      : (isPaidOrder && order && order.status === 'Awaiting Confirmation' && !order.released_to_kitchen_at);
   const isPaidReconciliation =
     typeof needsReconciliation !== 'undefined'
       ? Boolean(needsReconciliation)
-      : (isPaidOrder && isOnline && (!order.released_to_kitchen_at || isCancelledOrRefunded));
+      : (isPaidOrder && isOnline && !order.released_to_kitchen_at && isCancelledOrRefunded);
 %>
 <div
   id="payment-page"
@@ -12,6 +16,7 @@
   data-is-online="<%= isOnline ? 'true' : 'false' %>"
   data-is-paid="<%= isPaidOrder ? 'true' : 'false' %>"
   data-is-closed="<%= isCancelledOrRefunded ? 'true' : 'false' %>"
+  data-awaiting-confirmation="<%= isAwaitingConfirmation ? 'true' : 'false' %>"
   data-needs-reconciliation="<%= isPaidReconciliation ? 'true' : 'false' %>"
   class="min-h-screen flex items-center justify-center px-4 pt-32 pb-20 bg-[#0B0C10] text-sand"
 >
@@ -76,6 +81,8 @@
       <span id="verify-status-text">
         <% if (isPaidReconciliation) { %>
           Payment received and recorded by ABA PayWay, but this order was cancelled and was not released to the kitchen. Do not pay again — please contact staff for reconciliation.
+        <% } else if (isAwaitingConfirmation) { %>
+          Payment verified by ABA PayWay! Your order is in the branch cashier queue awaiting store confirmation.
         <% } else if (isPaidOrder) { %>
           Payment verified by ABA PayWay. Your order has been released to the kitchen.
         <% } else if (isCancelledOrRefunded) { %>
@@ -196,9 +203,14 @@
           if (pollTimer) clearInterval(pollTimer);
           hidePaymentControls();
 
-          const needsReconciliation = Boolean(data.needsReconciliation) || !data.releasedToKitchenAt;
+          const needsReconciliation = Boolean(data.needsReconciliation);
+          const awaitingConfirmation = Boolean(data.awaitingConfirmation) || data.orderStatus === 'Awaiting Confirmation';
           if (headingEl) {
-            headingEl.textContent = needsReconciliation ? 'Payment Received' : 'Payment Verified';
+            headingEl.textContent = needsReconciliation
+              ? 'Payment Received'
+              : awaitingConfirmation
+                ? 'Paid · Awaiting Confirmation'
+                : 'Payment Verified';
           }
           if (amountLabelEl) {
             amountLabelEl.textContent = 'Amount Paid (USD)';
@@ -206,10 +218,14 @@
           setVisualState(
             needsReconciliation
               ? 'fa-solid fa-circle-info text-amber-400 mt-0.5'
-              : 'fa-solid fa-circle-check text-emerald-400 mt-0.5',
+              : awaitingConfirmation
+                ? 'fa-solid fa-clock text-gold mt-0.5'
+                : 'fa-solid fa-circle-check text-emerald-400 mt-0.5',
             needsReconciliation
               ? (data.message || 'Payment received and recorded by ABA PayWay, but this order was cancelled and was not released to the kitchen. Do not pay again — please contact staff for reconciliation.')
-              : 'Payment verified by ABA PayWay! Your order has been released to the kitchen.',
+              : awaitingConfirmation
+                ? (data.message || 'Payment verified by ABA PayWay! Your order is in the branch cashier queue awaiting store confirmation.')
+                : 'Payment verified by ABA PayWay! Your order has been released to the kitchen.',
             data.paymentStatus || 'PAID',
             data.orderStatus || 'Pending'
           );

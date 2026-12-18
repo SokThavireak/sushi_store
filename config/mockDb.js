@@ -140,6 +140,8 @@ const initialLocations = [
     address: "123 Sakura Boulevard, Central District",
     phone: "+855 23 888 123",
     status: "Open",
+    hours_mon_fri: "10:00 - 22:00",
+    hours_sat_sun: "11:00 - 23:00",
   },
   {
     id: 2,
@@ -147,6 +149,8 @@ const initialLocations = [
     address: "88 Sisowath Quay, Riverside",
     phone: "+855 23 999 456",
     status: "Open",
+    hours_mon_fri: "11:00 - 22:00",
+    hours_sat_sun: "11:00 - 23:00",
   },
   {
     id: 3,
@@ -154,6 +158,8 @@ const initialLocations = [
     address: "45 Street 302, Boeung Keng Kang 1",
     phone: "+855 23 777 789",
     status: "Open",
+    hours_mon_fri: "10:00 - 22:00",
+    hours_sat_sun: "10:00 - 23:00",
   },
 ];
 

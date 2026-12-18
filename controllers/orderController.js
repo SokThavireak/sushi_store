@@ -1,8 +1,10 @@
 import { logAuditEvent } from "../middleware/security.js";
 import {
+  confirmPaidOrderByCashier,
   updateStaffOrderStatusAtomically,
   validateStaffOrderMutation,
 } from "../services/paymentWorkflow.js";
+import { retryPendingTelegramNotifications } from "../services/telegramNotifications.js";
 
 // POST: Process staff counter checkout for Cash or QR (preserves staff counter workflow, blocks online shortcuts)
 export const processStaffCheckout = async (req, res) => {
@@ -169,6 +171,49 @@ export const updateAdminOrderDetailsApi = async (req, res) => {
       message: "Order updated successfully",
       order: result.order,
     });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+};
+
+// POST /api/admin/orders/:id/confirm
+export const confirmAdminOrderApi = async (req, res) => {
+  try {
+    const result = await confirmPaidOrderByCashier({
+      pool: req.pool,
+      orderId: req.params.id,
+      actor: req.user,
+      ip: req.ip,
+      env: req.env || process.env,
+      ...(req.fetchImpl ? { fetchImpl: req.fetchImpl } : {}),
+    });
+    if (!result.ok) {
+      return res.status(result.statusCode).json({
+        error: result.error,
+        ...(result.code ? { code: result.code } : {}),
+      });
+    }
+    return res.status(200).json({
+      success: true,
+      alreadyConfirmed: result.alreadyConfirmed,
+      newlyConfirmed: result.newlyConfirmed,
+      order: result.order,
+      confirmationNotification: result.confirmationNotification || null,
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+};
+
+// POST /api/admin/notifications/retry
+export const retryTelegramNotificationsApi = async (req, res) => {
+  try {
+    const summary = await retryPendingTelegramNotifications({
+      pool: req.pool,
+      env: req.env || process.env,
+      ...(req.fetchImpl ? { fetchImpl: req.fetchImpl } : {}),
+    });
+    return res.status(200).json({ success: true, ...summary });
   } catch (err) {
     return res.status(500).json({ error: err.message });
   }

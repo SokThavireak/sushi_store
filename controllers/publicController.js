@@ -6,6 +6,7 @@ import {
   createOrderFromCart,
   isOrderPaidNeedingReconciliation,
 } from "../services/paymentWorkflow.js";
+import { createTelegramLinkToken } from "../services/telegramService.js";
 
 const router = express.Router();
 
@@ -243,7 +244,8 @@ router.get("/offers", async (req, res) => {
 // Checkout Page
 router.get("/checkout", checkAuthenticated, async (req, res) => {
   try {
-    const cartRes = await pool.query(
+    const db = req.pool || pool;
+    const cartRes = await db.query(
       `SELECT c.id as cart_id, c.quantity, p.id as product_id, p.name, p.price, p.image_url 
        FROM cart c 
        JOIN products p ON c.product_id = p.id 
@@ -251,16 +253,78 @@ router.get("/checkout", checkAuthenticated, async (req, res) => {
        ORDER BY c.id ASC`,
       [req.user.id]
     );
-    const locRes = await pool.query("SELECT * FROM locations WHERE status = 'Open'");
+    const locRes = await db.query("SELECT * FROM locations WHERE status = 'Open' ORDER BY id ASC");
+
+    let customerProfile = {
+      phone: "",
+      telegramConnected: false,
+      telegramUsername: null,
+    };
+    if (!db.isMock && !(typeof req.user.id === "string" && req.user.id.startsWith("env-"))) {
+      try {
+        const userRes = await db.query(
+          "SELECT phone, telegram_chat_id, telegram_user_id, telegram_username FROM users WHERE id = $1 LIMIT 1",
+          [req.user.id]
+        );
+        if (userRes.rows.length > 0) {
+          const u = userRes.rows[0];
+          customerProfile = {
+            phone: u.phone || "",
+            telegramConnected: Boolean(u.telegram_chat_id || u.telegram_user_id),
+            telegramUsername: u.telegram_username || null,
+          };
+        }
+      } catch {
+        // Ignore if optional columns not yet migrated
+      }
+    }
+
     res.render("website/checkout", {
       title: "Checkout - Murakami Sushi",
       cart: cartRes.rows,
       locations: locRes.rows,
+      customerProfile,
+      storeTimezone: process.env.STORE_TIMEZONE || "Asia/Phnom_Penh",
       layout: "layouts",
     });
   } catch (err) {
     console.error("Error loading checkout page:", err);
     res.status(500).send("Error loading checkout");
+  }
+});
+
+// Connect Telegram deep-link token generator for website checkout
+router.post("/api/website/telegram/link", checkAuthenticated, async (req, res) => {
+  try {
+    const db = req.pool || pool;
+    const result = await createTelegramLinkToken({ pool: db, userId: req.user.id });
+    if (!result.ok) {
+      return res.status(result.statusCode).json({ error: result.error });
+    }
+    return res.status(200).json(result);
+  } catch (err) {
+    return res.status(500).json({ error: "Unable to create Telegram link." });
+  }
+});
+
+// Check whether authenticated website customer has connected Telegram
+router.get("/api/website/telegram/status", checkAuthenticated, async (req, res) => {
+  try {
+    const db = req.pool || pool;
+    if (db.isMock) {
+      return res.json({ connected: false, telegramUsername: null });
+    }
+    const userRes = await db.query(
+      "SELECT telegram_chat_id, telegram_user_id, telegram_username FROM users WHERE id = $1 LIMIT 1",
+      [req.user.id]
+    );
+    const u = userRes.rows[0] || {};
+    return res.json({
+      connected: Boolean(u.telegram_chat_id || u.telegram_user_id),
+      telegramUsername: u.telegram_username || null,
+    });
+  } catch (err) {
+    return res.status(500).json({ error: "Unable to load Telegram status." });
   }
 });
 

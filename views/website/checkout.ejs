@@ -1,18 +1,28 @@
-<div class="max-w-4xl mx-auto px-6 pt-32 pb-20 text-sand">
+<%
+  const profile = typeof customerProfile !== 'undefined' && customerProfile
+    ? customerProfile
+    : { phone: '', telegramConnected: false, telegramUsername: null };
+  const tz = typeof storeTimezone !== 'undefined' && storeTimezone ? storeTimezone : 'Asia/Phnom_Penh';
+%>
+<div id="checkout-page" data-timezone="<%= tz %>" class="max-w-5xl mx-auto px-6 pt-32 pb-20 text-sand">
   <div class="mb-10">
     <span class="text-[10px] uppercase tracking-[0.28em] text-gold font-sans block mb-2">
-      Online Pick-up Checkout · ABA PayWay KHQR
+      Online Ordering · Delivery &amp; Self-Pickup · ABA PayWay KHQR
     </span>
     <h1 class="font-serif text-3xl sm:text-5xl uppercase tracking-[0.08em] text-[#F5F5F0] font-light">
       Confirm Online Order
     </h1>
+    <p class="text-xs text-sand-muted mt-3">
+      Confirm cart → Phone &amp; Telegram → Branch → Delivery or Self-pickup → Requested time → ABA KHQR payment
+    </p>
   </div>
 
-  <div id="checkout-error-banner" class="hidden mb-6 p-4 border border-crimson bg-crimson/15 text-sand text-sm flex items-start gap-3">
+  <div id="checkout-error-banner" role="alert" class="hidden mb-6 p-4 border border-crimson bg-crimson/15 text-sand text-sm flex items-start gap-3">
     <i class="fa-solid fa-circle-exclamation text-crimson mt-0.5"></i>
     <div>
-      <p class="font-semibold uppercase tracking-wider text-xs text-white mb-1">Checkout Unavailable</p>
+      <p class="font-semibold uppercase tracking-wider text-xs text-white mb-1">Please Review Your Order</p>
       <p id="checkout-error-text" class="text-xs text-sand/90"></p>
+      <p class="text-[11px] text-sand-muted mt-1">Your cart has been preserved so you can adjust the time, branch, or details.</p>
     </div>
   </div>
 
@@ -21,31 +31,162 @@
       <form id="checkout-form" class="space-y-6">
         <input type="hidden" name="payment_method" value="ABA_KHQR" />
 
+        <!-- Step 1: Phone Number & Connect Telegram -->
+        <div class="bg-[#12141A] p-6 border border-white/10 space-y-4">
+          <h2 class="font-serif text-xl uppercase tracking-[0.08em] flex items-center gap-3 text-white">
+            <i class="fa-solid fa-phone text-gold text-base"></i> 1. Contact &amp; Telegram Receipts
+          </h2>
+
+          <div>
+            <label for="customer-phone" class="block text-[10px] uppercase tracking-[0.22em] text-gold mb-2">
+              Phone Number (Required)
+            </label>
+            <input
+              id="customer-phone"
+              name="customer_phone"
+              type="tel"
+              value="<%= profile.phone %>"
+              placeholder="+855 12 345 678"
+              required
+              class="w-full bg-[#181A22] border border-white/15 px-4 py-3 text-xs text-sand focus:outline-none focus:border-gold"
+            />
+          </div>
+
+          <div class="p-4 bg-[#181A22] border border-white/10 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div>
+              <p class="text-xs font-semibold text-white flex items-center gap-2">
+                <i class="fa-brands fa-telegram text-gold"></i>
+                <span>Telegram Receipt &amp; Store Confirmation</span>
+              </p>
+              <p id="tg-link-status-text" class="text-[11px] text-sand-muted mt-1">
+                <% if (profile.telegramConnected) { %>
+                  Connected<%= profile.telegramUsername ? ' as @' + profile.telegramUsername : '' %>. Payment receipts and branch confirmations will be sent to your Telegram chat.
+                <% } else { %>
+                  Connect your Telegram chat to receive your payment receipt and separate branch confirmation message.
+                <% } %>
+              </p>
+              <p id="tg-link-fallback" class="hidden text-[11px] text-gold font-mono mt-1.5"></p>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                id="connect-telegram-btn"
+                class="px-4 py-2 border border-gold/60 text-gold text-[10px] uppercase tracking-[0.18em] hover:bg-gold hover:text-[#0B0C10] transition-colors"
+              >
+                <%= profile.telegramConnected ? 'Reconnect Telegram' : 'Connect Telegram' %>
+              </button>
+              <button
+                type="button"
+                id="refresh-telegram-btn"
+                class="px-3 py-2 border border-white/15 text-sand-muted hover:text-gold text-[10px] uppercase tracking-[0.16em]"
+              >
+                Check
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Step 2: Select Branch -->
         <div class="bg-[#12141A] p-6 border border-white/10">
           <h2 class="font-serif text-xl uppercase tracking-[0.08em] mb-4 flex items-center gap-3 text-white">
-            <i class="fa-solid fa-store text-gold text-base"></i> Select Pick-up Store
+            <i class="fa-solid fa-store text-gold text-base"></i> 2. Select Branch
           </h2>
 
           <div class="space-y-3">
             <% if (locations.length > 0) { %>
               <% locations.forEach((loc, idx) => { %>
-                <label class="flex items-center p-4 border border-white/10 cursor-pointer hover:border-gold/50 transition has-[:checked]:border-gold has-[:checked]:bg-gold/5">
-                  <input type="radio" name="pickup_location" value="<%= loc.name %>" <%= idx === 0 ? 'checked' : '' %> required class="w-4 h-4 accent-[#C5A880]">
-                  <div class="ml-4">
+                <label class="flex items-start p-4 border border-white/10 cursor-pointer hover:border-gold/50 transition has-[:checked]:border-gold has-[:checked]:bg-gold/5">
+                  <input
+                    type="radio"
+                    name="pickup_location"
+                    value="<%= loc.name %>"
+                    data-branch-address="<%= loc.address || '' %>"
+                    data-hours-weekday="<%= loc.hours_mon_fri || '10:00 - 22:00' %>"
+                    data-hours-weekend="<%= loc.hours_sat_sun || loc.hours_mon_fri || '11:00 - 23:00' %>"
+                    <%= idx === 0 ? 'checked' : '' %>
+                    required
+                    class="w-4 h-4 mt-0.5 accent-[#C5A880]"
+                  />
+                  <div class="ml-4 flex-1">
                     <span class="block font-semibold text-sm text-white"><%= loc.name %></span>
-                    <span class="block text-xs text-sand-muted"><%= loc.address %></span>
+                    <span class="block text-xs text-sand-muted mt-0.5"><%= loc.address %></span>
+                    <span class="block text-[11px] text-gold/90 mt-1">
+                      Mon–Fri: <%= loc.hours_mon_fri || '10:00 - 22:00' %> · Sat–Sun: <%= loc.hours_sat_sun || loc.hours_mon_fri || '11:00 - 23:00' %>
+                    </span>
                   </div>
                 </label>
               <% }) %>
             <% } else { %>
-              <p class="text-crimson text-sm">No open stores are currently available. Please try again later.</p>
+              <p class="text-crimson text-sm">No open branches are currently available. Please try again later.</p>
             <% } %>
           </div>
         </div>
 
+        <!-- Step 3: Delivery or Self-Pickup -->
+        <div class="bg-[#12141A] p-6 border border-white/10 space-y-4">
+          <h2 class="font-serif text-xl uppercase tracking-[0.08em] flex items-center gap-3 text-white">
+            <i class="fa-solid fa-motorcycle text-gold text-base"></i> 3. Delivery or Self-Pickup
+          </h2>
+
+          <div class="grid grid-cols-2 gap-3">
+            <label class="flex items-center gap-3 p-4 border border-white/10 cursor-pointer hover:border-gold/50 has-[:checked]:border-gold has-[:checked]:bg-gold/5">
+              <input type="radio" name="fulfillment_type" value="pickup" checked class="w-4 h-4 accent-[#C5A880]" />
+              <div>
+                <span class="block text-xs font-semibold uppercase tracking-[0.14em] text-white">Self-Pickup</span>
+                <span class="block text-[11px] text-sand-muted">Collect at branch</span>
+              </div>
+            </label>
+            <label class="flex items-center gap-3 p-4 border border-white/10 cursor-pointer hover:border-gold/50 has-[:checked]:border-gold has-[:checked]:bg-gold/5">
+              <input type="radio" name="fulfillment_type" value="delivery" class="w-4 h-4 accent-[#C5A880]" />
+              <div>
+                <span class="block text-xs font-semibold uppercase tracking-[0.14em] text-white">Delivery</span>
+                <span class="block text-[11px] text-sand-muted">Deliver to your address</span>
+              </div>
+            </label>
+          </div>
+
+          <div id="pickup-address-box" class="p-4 bg-[#181A22] border border-white/10 text-xs">
+            <span class="text-[10px] uppercase tracking-[0.2em] text-gold block mb-1">Branch Pickup Address</span>
+            <p id="selected-branch-address" class="text-sand">
+              <%= locations.length > 0 ? locations[0].address : 'Select a branch above' %>
+            </p>
+          </div>
+
+          <div id="delivery-address-box" class="hidden">
+            <label for="delivery-location" class="block text-[10px] uppercase tracking-[0.22em] text-gold mb-2">
+              Delivery Address (Required for Delivery)
+            </label>
+            <textarea
+              id="delivery-location"
+              name="delivery_location"
+              rows="2"
+              placeholder="House/Building, Street, Sangkat/District, landmark..."
+              class="w-full bg-[#181A22] border border-white/15 px-4 py-3 text-xs text-sand focus:outline-none focus:border-gold"
+            ></textarea>
+          </div>
+        </div>
+
+        <!-- Step 4: Requested Time -->
+        <div class="bg-[#12141A] p-6 border border-white/10 space-y-3">
+          <h2 class="font-serif text-xl uppercase tracking-[0.08em] flex items-center gap-3 text-white">
+            <i class="fa-regular fa-clock text-gold text-base"></i> 4. Requested Time
+          </h2>
+          <p id="branch-hours-hint" class="text-xs text-sand-muted">
+            Choose a date and time within the selected branch's local opening hours (<%= tz %>). Validated on the server before issuing ABA KHQR.
+          </p>
+          <input
+            id="requested-time"
+            name="requested_time"
+            type="datetime-local"
+            required
+            class="w-full bg-[#181A22] border border-white/15 px-4 py-3 text-xs text-sand focus:outline-none focus:border-gold"
+          />
+        </div>
+
+        <!-- Step 5: Payment Method -->
         <div class="bg-[#12141A] p-6 border border-gold/30">
           <h2 class="font-serif text-xl uppercase tracking-[0.08em] mb-3 flex items-center gap-3 text-white">
-            <i class="fa-solid fa-qrcode text-gold text-base"></i> Payment Method
+            <i class="fa-solid fa-qrcode text-gold text-base"></i> 5. ABA PayWay KHQR Payment
           </h2>
           <div class="flex items-center justify-between p-4 bg-[#181A22] border border-gold/40">
             <div class="flex items-center gap-3">
@@ -54,7 +195,7 @@
               </div>
               <div>
                 <p class="text-sm font-semibold text-white">ABA PayWay KHQR (USD)</p>
-                <p class="text-xs text-sand-muted">Online orders are verified exclusively via ABA PayWay KHQR. Cash is only available at the store counter.</p>
+                <p class="text-xs text-sand-muted">After verified payment, your order goes to the selected branch's cashier queue for confirmation.</p>
               </div>
             </div>
             <span class="text-[10px] uppercase tracking-[0.2em] text-gold border border-gold/40 px-2.5 py-1">Required</span>
@@ -70,7 +211,10 @@
 
     <div class="md:col-span-1">
       <div class="bg-[#12141A] p-6 sticky top-28 border border-white/10">
-        <h3 class="font-serif text-xl uppercase tracking-[0.08em] mb-4 text-white border-b border-white/10 pb-3">Order Summary</h3>
+        <div class="flex items-center justify-between mb-4 border-b border-white/10 pb-3">
+          <h3 class="font-serif text-xl uppercase tracking-[0.08em] text-white">Confirm Cart</h3>
+          <a href="/menu" class="text-[10px] uppercase tracking-[0.18em] text-gold hover:underline">Edit Cart</a>
+        </div>
         <div class="space-y-3 mb-5 max-h-64 overflow-y-auto">
           <% let total = 0; %>
           <% cart.forEach(item => { const lineTotal = Number(item.price) * Number(item.quantity); total += lineTotal; %>
@@ -81,11 +225,11 @@
           <% }) %>
         </div>
         <div class="border-t border-white/10 pt-4 flex justify-between items-baseline">
-          <span class="text-xs uppercase tracking-[0.2em] text-sand-muted">Total (USD)</span>
+          <span class="text-xs uppercase tracking-[0.2em] text-sand-muted">Final Total (USD)</span>
           <span class="font-serif text-2xl text-gold">$<%= total.toFixed(2) %></span>
         </div>
         <p class="text-[11px] text-sand-muted mt-4 leading-relaxed">
-          Your order enters kitchen preparation automatically once ABA PayWay verifies settlement.
+          Paid orders enter the selected branch's cashier queue as <strong>Paid / Awaiting confirmation</strong> and move to <strong>Preparing</strong> once confirmed.
         </p>
       </div>
     </div>
@@ -98,9 +242,17 @@
     const btn = document.getElementById('confirm-btn');
     const errorBanner = document.getElementById('checkout-error-banner');
     const errorText = document.getElementById('checkout-error-text');
+    const pickupAddressBox = document.getElementById('pickup-address-box');
+    const deliveryAddressBox = document.getElementById('delivery-address-box');
+    const deliveryInput = document.getElementById('delivery-location');
+    const selectedBranchAddress = document.getElementById('selected-branch-address');
+    const branchHoursHint = document.getElementById('branch-hours-hint');
+    const connectTgBtn = document.getElementById('connect-telegram-btn');
+    const refreshTgBtn = document.getElementById('refresh-telegram-btn');
+    const tgStatusText = document.getElementById('tg-link-status-text');
+    const tgFallback = document.getElementById('tg-link-fallback');
 
-    // Stable per-page-load idempotency key prevents duplicate orders on retries/double-clicks
-    const idempotencyKey =
+    let idempotencyKey =
       (window.crypto && typeof window.crypto.randomUUID === 'function')
         ? window.crypto.randomUUID()
         : 'chk-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10);
@@ -115,13 +267,91 @@
       }
     }
 
+    function syncBranchDetails() {
+      const selected = form.querySelector('input[name="pickup_location"]:checked');
+      if (!selected) return;
+      if (selectedBranchAddress) {
+        selectedBranchAddress.textContent = selected.dataset.branchAddress || selected.value;
+      }
+      if (branchHoursHint) {
+        const wd = selected.dataset.hoursWeekday || '10:00 - 22:00';
+        const we = selected.dataset.hoursWeekend || wd;
+        branchHoursHint.textContent = `${selected.value} hours — Mon–Fri: ${wd} · Sat–Sun: ${we}. Validated on the server before issuing ABA KHQR.`;
+      }
+    }
+
+    function syncFulfillmentUi() {
+      const selected = form.querySelector('input[name="fulfillment_type"]:checked');
+      const isDelivery = selected && selected.value === 'delivery';
+      if (pickupAddressBox) pickupAddressBox.classList.toggle('hidden', isDelivery);
+      if (deliveryAddressBox) deliveryAddressBox.classList.toggle('hidden', !isDelivery);
+      if (deliveryInput) deliveryInput.required = Boolean(isDelivery);
+    }
+
+    form.querySelectorAll('input[name="pickup_location"]').forEach((r) => {
+      r.addEventListener('change', syncBranchDetails);
+    });
+    form.querySelectorAll('input[name="fulfillment_type"]').forEach((r) => {
+      r.addEventListener('change', syncFulfillmentUi);
+    });
+    syncBranchDetails();
+    syncFulfillmentUi();
+
+    if (connectTgBtn) {
+      connectTgBtn.addEventListener('click', async () => {
+        connectTgBtn.disabled = true;
+        try {
+          const res = await fetch('/api/website/telegram/link', { method: 'POST', headers: { Accept: 'application/json' } });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            showCheckoutError(data.error || 'Unable to generate Telegram connection link.');
+            return;
+          }
+          if (data.deepLinkUrl) {
+            window.open(data.deepLinkUrl, '_blank', 'noopener,noreferrer');
+            if (tgStatusText) {
+              tgStatusText.textContent = 'Telegram opened — tap Start in the bot chat, then click Check to confirm connection.';
+            }
+          } else if (data.startCommand && tgFallback) {
+            tgFallback.textContent = `Send this command to the Murakami Sushi bot: ${data.startCommand}`;
+            tgFallback.classList.remove('hidden');
+          }
+        } finally {
+          connectTgBtn.disabled = false;
+        }
+      });
+    }
+
+    if (refreshTgBtn) {
+      refreshTgBtn.addEventListener('click', async () => {
+        const res = await fetch('/api/website/telegram/status', { headers: { Accept: 'application/json' } });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && tgStatusText) {
+          tgStatusText.textContent = data.connected
+            ? `Connected${data.telegramUsername ? ' as @' + data.telegramUsername : ''}. Receipts and branch confirmations will be sent to your Telegram chat.`
+            : 'Not connected yet. Tap Connect Telegram and press Start in the bot chat.';
+        }
+      });
+    }
+
     form.addEventListener('submit', async function (e) {
       e.preventDefault();
       if (submitting) return;
 
       const selectedLoc = form.querySelector('input[name="pickup_location"]:checked');
+      const selectedFulfillment = form.querySelector('input[name="fulfillment_type"]:checked');
+      const phoneInput = document.getElementById('customer-phone');
+      const requestedTimeInput = document.getElementById('requested-time');
+
       if (!selectedLoc) {
-        showCheckoutError('Please select a pick-up store.');
+        showCheckoutError('Please select a branch.');
+        return;
+      }
+
+      const fulfillmentType = selectedFulfillment ? selectedFulfillment.value : 'pickup';
+      const deliveryLocation = deliveryInput ? deliveryInput.value.trim() : '';
+      if (fulfillmentType === 'delivery' && deliveryLocation.length < 5) {
+        showCheckoutError('Please enter a delivery address for delivery orders.');
         return;
       }
 
@@ -129,20 +359,25 @@
       errorBanner.classList.add('hidden');
       btn.disabled = true;
       const originalHtml = btn.innerHTML;
-      btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> <span>Generating ABA KHQR...</span>';
+      btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> <span>Validating &amp; Generating KHQR...</span>';
 
       try {
         const res = await fetch('/api/orders', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'Accept': 'application/json'
+            'Accept': 'application/json',
           },
           body: JSON.stringify({
             pickup_location: selectedLoc.value,
+            fulfillment_type: fulfillmentType,
+            delivery_location: fulfillmentType === 'delivery' ? deliveryLocation : null,
+            customer_phone: phoneInput ? phoneInput.value.trim() : '',
+            requested_time: requestedTimeInput ? requestedTimeInput.value : '',
+            requires_cashier_confirmation: true,
             payment_method: 'ABA_KHQR',
-            idempotency_key: idempotencyKey
-          })
+            idempotency_key: idempotencyKey,
+          }),
         });
 
         const data = await res.json().catch(() => ({}));
@@ -151,7 +386,7 @@
           return;
         }
 
-        showCheckoutError(data.error || 'ABA PayWay KHQR is temporarily unavailable. Your cart has been preserved.');
+        showCheckoutError(data.error || 'Unable to create order. Your cart has been preserved.');
         submitting = false;
         btn.disabled = false;
         btn.innerHTML = originalHtml;
