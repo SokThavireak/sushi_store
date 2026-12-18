@@ -73,8 +73,9 @@
         <span class="text-[9px] uppercase tracking-[0.26em] text-gold block mt-1">Telegram Pickup Atelier</span>
       </div>
       <div class="text-right">
-        <span id="tg-customer-name" class="text-[11px] text-sand-muted block truncate max-w-[140px]">Connecting…</span>
-        <span id="tg-cart-header-total" class="text-xs font-semibold text-gold">$0.00</span>
+        <span id="tg-customer-name" class="text-[11px] text-sand-muted block truncate max-w-[140px]"></span>
+        <span id="tg-cart-header-total" class="hidden text-xs font-semibold text-gold">$0.00</span>
+        <button id="tg-sign-out" type="button" class="hidden text-xs text-sand-muted ml-2 underline">Log out</button>
       </div>
     </div>
   </header>
@@ -83,17 +84,31 @@
   <div id="tg-toast" role="status" aria-live="polite" class="fixed top-16 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-md hidden px-4 py-3 bg-[#181A22] border border-gold/50 text-xs text-sand shadow-2xl"></div>
 
   <main class="max-w-md mx-auto px-4 pt-4">
-    <!-- Auth Error State (shown when opened outside Telegram or invalid initData) -->
-    <section id="tg-auth-error" class="hidden bg-[#12141A] border border-crimson/50 p-6 text-center space-y-3 my-8">
-      <i class="fa-solid fa-shield-halved text-gold text-2xl"></i>
-      <h1 class="font-serif text-2xl uppercase tracking-[0.08em] text-white">Open In Telegram</h1>
-      <p id="tg-auth-error-msg" class="text-xs text-sand-muted leading-relaxed">
-        Please launch Murakami Sushi from the Telegram bot using the Order Sushi button so we can verify your account and restore your cart.
-      </p>
+    <section id="tg-login" class="max-w-sm mx-auto pt-5 pb-8">
+      <h1 class="font-serif text-4xl text-center">Customer login</h1>
+      <p class="text-sm text-sand-muted text-center mt-2 mb-6">Sign in to see your cart and pickup orders.</p>
+      <p id="tg-auth-error-msg" role="alert" class="text-sm text-gold-light text-center mb-4"></p>
+      <form id="tg-login-form" method="post">
+        <fieldset id="tg-login-fields" disabled class="disabled:opacity-60">
+          <button type="button" id="tg-continue" class="w-full bg-gold text-canvas py-3 text-sm font-semibold">
+            <i class="fa-brands fa-telegram mr-2" aria-hidden="true"></i>Continue with Telegram
+          </button>
+          <div class="flex items-center gap-3 my-5 text-xs text-sand-muted">
+            <span class="flex-1 border-t border-white/10"></span>or use your store account<span class="flex-1 border-t border-white/10"></span>
+          </div>
+          <label for="tg-email" class="text-sm">Email</label>
+          <input id="tg-email" type="email" autocomplete="username" required maxlength="254"
+            class="block w-full bg-canvas-card border border-white/20 focus:border-gold outline-none p-3 mt-1 mb-4">
+          <label for="tg-password" class="text-sm">Password</label>
+          <input id="tg-password" type="password" autocomplete="current-password" required maxlength="1024"
+            class="block w-full bg-canvas-card border border-white/20 focus:border-gold outline-none p-3 mt-1 mb-5">
+          <button type="submit" class="w-full border border-gold text-gold py-3 text-sm font-semibold">Log in with email</button>
+        </fieldset>
+      </form>
     </section>
 
     <!-- Loading Skeleton -->
-    <section id="tg-loading" class="py-16 text-center space-y-3">
+    <section id="tg-loading" class="hidden py-16 text-center space-y-3">
       <i class="fa-solid fa-spinner fa-spin text-gold text-xl"></i>
       <p class="text-xs uppercase tracking-[0.24em] text-sand-muted">Preparing Atelier Menu…</p>
     </section>
@@ -251,7 +266,7 @@
   </main>
 
   <!-- Fixed Bottom Navigation -->
-  <nav class="fixed bottom-0 inset-x-0 z-40 bg-[#12141A]/95 backdrop-blur-md border-t border-white/10" aria-label="Telegram Mini App navigation">
+  <nav id="tg-nav" class="hidden fixed bottom-0 inset-x-0 z-40 bg-[#12141A]/95 backdrop-blur-md border-t border-white/10" aria-label="Telegram Mini App navigation">
     <div class="max-w-md mx-auto grid grid-cols-4 text-center">
       <button type="button" class="tg-tab-btn relative py-3 text-sand-muted flex flex-col items-center gap-1" data-tab="menu" aria-selected="true">
         <span class="tg-tab-indicator opacity-0 absolute top-0 inset-x-4 h-[2px] bg-gold transition-opacity"></span>
@@ -845,39 +860,49 @@
         }
       }
 
-      async function bootstrapApp() {
-        const loading = document.getElementById('tg-loading');
-        const authError = document.getElementById('tg-auth-error');
-        const authErrorMsg = document.getElementById('tg-auth-error-msg');
-
-        if (!state.initData) {
-          if (loading) loading.classList.add('hidden');
-          if (authError) authError.classList.remove('hidden');
-          return;
+      const login = document.getElementById('tg-login');
+      const fields = document.getElementById('tg-login-fields');
+      const message = document.getElementById('tg-auth-error-msg');
+      const password = document.getElementById('tg-password');
+      const loading = document.getElementById('tg-loading');
+      async function signIn(credentials = {}) {
+        if (fields.disabled) return;
+        fields.disabled = true;
+        password.value = '';
+        message.textContent = '';
+        login.classList.add('hidden');
+        loading.classList.remove('hidden');
+        try {
+          const auth = await apiFetch('/api/tg/auth', {
+            method: 'POST',
+            body: JSON.stringify({ initData: state.initData, ...credentials }),
+          });
+          if (!auth.ok || !auth.data.token) {
+            message.textContent = auth.data.error || 'Unable to log in. Please try again.';
+            return;
+          }
+          state.token = auth.data.token;
+          const boot = await apiFetch('/api/tg/bootstrap');
+          if (!boot.ok || !boot.data.customer) {
+            message.textContent = boot.data.error || 'Unable to load the menu. Please try again.';
+            return;
+          }
+          state.customer = boot.data.customer;
+          showStore(boot);
+        } catch {
+          message.textContent = 'Unable to load the store. Please try again.';
+        } finally {
+          loading.classList.add('hidden');
+          if (message.textContent) {
+            state.token = null;
+            state.customer = null;
+            login.classList.remove('hidden');
+            fields.disabled = false;
+          }
         }
+      }
 
-        const authRes = await apiFetch('/api/tg/auth', {
-          method: 'POST',
-          body: JSON.stringify({ initData: state.initData }),
-        });
-
-        if (!authRes.ok) {
-          if (loading) loading.classList.add('hidden');
-          if (authError) authError.classList.remove('hidden');
-          if (authErrorMsg) authErrorMsg.textContent = authRes.data.error || 'Telegram verification failed.';
-          return;
-        }
-
-        state.token = authRes.data.token;
-        state.customer = authRes.data.customer;
-
-        const bootRes = await apiFetch('/api/tg/bootstrap');
-        if (!bootRes.ok) {
-          if (loading) loading.classList.add('hidden');
-          if (authError) authError.classList.remove('hidden');
-          if (authErrorMsg) authErrorMsg.textContent = bootRes.data.error || 'Unable to load storefront.';
-          return;
-        }
+      function showStore(bootRes) {
 
         state.categories = bootRes.data.categories || [];
         state.products = bootRes.data.products || [];
@@ -892,12 +917,12 @@
           nameEl.textContent = state.customer.displayName || 'Telegram Guest';
         }
 
-        if (loading) loading.classList.add('hidden');
         renderCategories();
         renderMenu();
         renderLocations();
         renderCart();
         renderPaymentView();
+        ['tg-nav', 'tg-cart-header-total', 'tg-sign-out'].forEach(id => document.getElementById(id).classList.remove('hidden'));
 
         // Automatically recover active pending order on reopen / return from ABA Mobile
         if (state.activeOrder) {
@@ -959,7 +984,18 @@
         }
       });
 
-      bootstrapApp();
+      if (state.initData) {
+        fields.disabled = false;
+      } else {
+        fields.classList.add('hidden');
+        message.textContent = 'Open Order Sushi from the Telegram bot to log in.';
+      }
+      document.getElementById('tg-continue').addEventListener('click', () => signIn());
+      document.getElementById('tg-login-form').addEventListener('submit', event => {
+        event.preventDefault();
+        signIn({ email: document.getElementById('tg-email').value.trim(), password: password.value });
+      });
+      document.getElementById('tg-sign-out').addEventListener('click', () => window.location.reload());
     })();
   </script>
 </body>

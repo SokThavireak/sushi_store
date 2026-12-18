@@ -240,12 +240,13 @@ export async function resolveTelegramCustomer({ pool, telegramUser }) {
  * Create a short-lived HMAC-signed bearer token bound to the verified customer ID & Telegram user ID.
  */
 export function signTelegramSessionToken(
-  { userId, telegramUserId, ttlSeconds = DEFAULT_TELEGRAM_INIT_DATA_MAX_AGE_SECONDS },
+  { userId, telegramUserId, loginEmail, demo, ttlSeconds = DEFAULT_TELEGRAM_INIT_DATA_MAX_AGE_SECONDS },
   { secret, nowSeconds = Math.floor(Date.now() / 1000) }
 ) {
   const payload = {
     uid: userId,
     tgid: Number(telegramUserId),
+    ...(loginEmail ? { loginEmail, demo: Boolean(demo) } : {}),
     role: "user",
     exp: nowSeconds + ttlSeconds,
   };
@@ -294,6 +295,7 @@ export function verifyTelegramSessionToken(
     valid: true,
     userId: payload.uid,
     telegramUserId: payload.tgid,
+    ...(payload.loginEmail ? { loginEmail: payload.loginEmail, demo: payload.demo } : {}),
   };
 }
 

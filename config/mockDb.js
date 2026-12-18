@@ -290,6 +290,12 @@ export function createMockPool() {
 
     // Users
     if (upper.includes("FROM USERS")) {
+      if (upper.includes("WHERE ID = $1")) {
+        const found = state.users.filter(u => u.id == params[0] &&
+          (!upper.includes("AND TELEGRAM_USER_ID = $2") || u.telegram_user_id == params[1]) &&
+          (!upper.includes("AND EMAIL = $2") || u.email === params[1]));
+        return { rows: found, rowCount: found.length };
+      }
       if (upper.includes("COUNT(*)")) {
         return { rows: [{ count: state.users.length }] };
       }
@@ -301,6 +307,16 @@ export function createMockPool() {
     }
 
     if (upper.startsWith("INSERT INTO USERS")) {
+      if (upper.includes("ON CONFLICT (TELEGRAM_USER_ID)")) {
+        const [email, telegram_user_id, telegram_username, telegram_display_name] = params;
+        let user = state.users.find(u => u.telegram_user_id === telegram_user_id);
+        if (!user) {
+          user = { id: nextUserId++, email, password: null, role: "user", telegram_user_id, created_at: new Date() };
+          state.users.push(user);
+        }
+        Object.assign(user, { telegram_username, telegram_display_name });
+        return { rows: [user], rowCount: 1 };
+      }
       const email = params[0];
       const password = params[1];
       const role = params[2] || "user";

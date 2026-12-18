@@ -1,4 +1,5 @@
 import crypto from "crypto";
+import bcrypt from "bcrypt";
 import { getAbaConfig } from "../services/abaPayment.js";
 import {
   ONLINE_PAYMENT_METHOD,
@@ -239,10 +240,16 @@ export const authenticateTelegramCustomer = async (req, res, next) => {
         return res.status(401).json({ error: verified.error, code: "INVALID_SESSION_TOKEN" });
       }
 
-      const userRes = await pool.query(
-        "SELECT id, email, role, telegram_user_id, telegram_username, telegram_display_name FROM users WHERE id = $1 AND telegram_user_id = $2 LIMIT 1",
-        [verified.userId, verified.telegramUserId]
-      );
+      if (verified.loginEmail && verified.demo !== Boolean(pool.isMock)) {
+        return res.status(401).json({ error: "Please log in again." });
+      }
+      const userRes = verified.loginEmail
+        ? await pool.query("SELECT id, email, role FROM users WHERE id = $1 AND email = $2 LIMIT 1",
+            [verified.userId, verified.loginEmail])
+        : await pool.query(
+            "SELECT id, email, role, telegram_user_id, telegram_username, telegram_display_name FROM users WHERE id = $1 AND telegram_user_id = $2 LIMIT 1",
+            [verified.userId, verified.telegramUserId]
+          );
       if (userRes.rows.length === 0) {
         return res.status(401).json({ error: "Telegram customer account not found." });
       }
@@ -258,9 +265,9 @@ export const authenticateTelegramCustomer = async (req, res, next) => {
         id: user.id,
         email: user.email,
         role: "user",
-        telegramUserId: Number(user.telegram_user_id),
+        telegramUserId: verified.telegramUserId,
         username: user.telegram_username || null,
-        displayName: user.telegram_display_name || `Guest ${user.telegram_user_id}`,
+        displayName: verified.loginEmail ? user.email.split("@")[0] : user.telegram_display_name || `Guest ${user.telegram_user_id}`,
       };
       return next();
     }
@@ -303,10 +310,35 @@ export const authenticateTelegramSession = async (req, res) => {
       return res.status(401).json({ error: validation.error, code: validation.code });
     }
 
-    const resolved = await resolveTelegramCustomer({
-      pool: req.pool,
-      telegramUser: validation.telegramUser,
-    });
+    // Password login selects an existing customer for this session only.
+    // Never change the account's persistent Telegram association.
+    const byEmail = req.body?.email !== undefined || req.body?.password !== undefined;
+    let resolved;
+    if (byEmail) {
+      const { email, password } = req.body;
+      if (typeof email !== "string" || !email.trim() || email.length > 254 ||
+          typeof password !== "string" || !password || password.length > 1024) {
+        return res.status(400).json({ error: "Enter your email and password." });
+      }
+      if (req.pool.isMock && env.DEMO_MODE !== "true") {
+        return res.status(503).json({ error: "Customer login is temporarily unavailable." });
+      }
+      const { rows: [account] } = await req.pool.query(
+        "SELECT id, email, role, password FROM users WHERE email = $1 LIMIT 1", [email.trim()]
+      );
+      if (account?.role !== "user" || !account.password || !(await bcrypt.compare(password, account.password))) {
+        return res.status(401).json({ error: "Check your customer email and password." });
+      }
+      resolved = { ok: true, customer: {
+        id: account.id, email: account.email, role: "user",
+        displayName: account.email.split("@")[0], telegramUserId: validation.telegramUser.id,
+      } };
+    } else {
+      resolved = await resolveTelegramCustomer({
+        pool: req.pool,
+        telegramUser: validation.telegramUser,
+      });
+    }
     if (!resolved.ok) {
       return res.status(resolved.statusCode).json({
         error: resolved.error,
@@ -317,6 +349,8 @@ export const authenticateTelegramSession = async (req, res) => {
     const token = signTelegramSessionToken(
       {
         userId: resolved.customer.id,
+        loginEmail: byEmail ? resolved.customer.email : undefined,
+        demo: req.pool.isMock,
         telegramUserId: resolved.customer.telegramUserId,
         ttlSeconds: cfg.maxAgeSeconds,
       },

@@ -19,7 +19,7 @@ import adminController from "./controllers/adminController.js";
 import managerController from "./controllers/managerController.js";
 
 import crypto from "crypto";
-import { secureHeaders, paymentRateLimiter } from "./middleware/security.js";
+import { secureHeaders, authRateLimiter, paymentRateLimiter } from "./middleware/security.js";
 import { checkAuthenticated, checkRole } from "./middleware/auth.js";
 import {
   renderPaymentPage,
@@ -145,7 +145,7 @@ app.post("/api/payments/aba/callback", paymentRateLimiter, handleAbaCallback);
 // TELEGRAM MINI APP & BOT ROUTES (SUSHI-TG-001)
 app.get("/tg", renderTelegramMiniApp);
 app.post("/api/telegram/webhook", handleTelegramWebhook);
-app.post("/api/tg/auth", authenticateTelegramSession);
+app.post("/api/tg/auth", authRateLimiter, authenticateTelegramSession);
 app.get("/api/tg/bootstrap", authenticateTelegramCustomer, getTelegramBootstrap);
 app.get("/api/tg/cart", authenticateTelegramCustomer, getTelegramCart);
 app.post("/api/tg/cart/items", authenticateTelegramCustomer, addTelegramCartItem);

@@ -6,6 +6,7 @@ import path from "path";
 import vm from "vm";
 import ejs from "ejs";
 import express from "express";
+import { createMockPool } from "../config/mockDb.js";
 import { secureHeaders } from "../middleware/security.js";
 
 import {
@@ -92,6 +93,53 @@ function createMockRes() {
     },
   };
 }
+
+test("Demo Telegram login keeps username separate from role and restores the correct customer", async () => {
+  const pool = createMockPool();
+  const telegramUser = { id: 6754321, username: "sushi_fan" };
+  const first = await resolveTelegramCustomer({ pool, telegramUser });
+  assert.equal(first.ok, true);
+  const again = await resolveTelegramCustomer({ pool, telegramUser });
+  assert.equal(again.customer.id, first.customer.id);
+  assert.equal(again.customer.username, "sushi_fan");
+  assert.equal(again.customer.telegramUserId, telegramUser.id);
+});
+
+test("Mini App email login requires signed Telegram data and a customer password", async () => {
+  const pool = createMockPool();
+  const env = { ...TEST_ENV, DEMO_MODE: "true" };
+  const nowSeconds = 1800000000;
+  const initData = buildSignedInitData({ user: { id: 999999 }, authDate: nowSeconds });
+  const credentials = { email: "customer@gmail.com", password: "123456", initData };
+  async function login(overrides) {
+    const res = createMockRes();
+    await authenticateTelegramSession({
+      pool, env, nowSeconds, headers: {}, body: { ...credentials, ...overrides }
+    }, res);
+    return res;
+  }
+  assert.equal((await login({ password: "wrong" })).statusCode, 401);
+  assert.equal((await login({ initData: "" })).statusCode, 401);
+  const admin = (await pool.query("SELECT * FROM users")).rows.find(u => u.role === "admin");
+  assert.equal((await login({ email: admin.email })).statusCode, 401);
+  const result = await login({});
+  assert.equal(result.statusCode, 200);
+  assert.equal(result.body.customer.id, 3);
+  assert.equal(result.body.customer.password, undefined);
+  const req = { pool, env, nowSeconds, headers: { authorization: "Bearer " + result.body.token } };
+  await authenticateTelegramCustomer(req, createMockRes(), () => {});
+  assert.equal(req.tgUser.id, 3);
+  const boot = createMockRes();
+  await getTelegramBootstrap(req, boot);
+  assert.ok(boot.body.products.length);
+  assert.equal(boot.body.customer.id, 3);
+  const customer = (await pool.query("SELECT * FROM users WHERE id = $1", [3])).rows[0];
+  assert.equal(customer.telegram_user_id, undefined);
+  const otherPool = { isMock: false, query: pool.query };
+  const rejected = createMockRes();
+  await authenticateTelegramCustomer({ ...req, pool: otherPool }, rejected, () => assert.fail("Demo token crossed databases"));
+  assert.equal(rejected.statusCode, 401);
+});
 
 function createTelegramFixtureDb() {
   let state = {
@@ -979,10 +1027,41 @@ test("SUSHI-TG-001: Reuses ABA KHQR workflow for same-phone deep link + KHQR ima
 // ============================================================================
 // 5. Telegram Mini App EJS view renders cleanly with zero EJS tokens in <script>
 // ============================================================================
+test("Opening the Mini App shows login first, even with Telegram launch data", () => {
+  const html = ejs.render(fs.readFileSync("views/telegram/app.ejs", "utf8"), { title: "Sushi" });
+  const login = html.match(/<section id="tg-login"[^>]*>/)?.[0];
+  assert.ok(login && !login.includes("hidden"));
+  for (const id of ["view-menu", "view-cart", "view-payment", "view-orders", "tg-nav"]) {
+    assert.match(html, new RegExp('id="' + id + '" class="hidden '));
+  }
+  const fields = { disabled: true };
+  const listeners = {};
+  const requests = [];
+  const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)][1][1];
+  vm.runInNewContext(script, {
+    window: { Telegram: { WebApp: { initData: "launch-data", ready() {}, expand() {} } }, addEventListener() {} },
+    document: {
+      getElementById: id => id === "tg-login-fields" ? fields : {
+        addEventListener(event, fn) { listeners[id + ":" + event] = fn; },
+      },
+      querySelectorAll: () => [],
+      addEventListener() {},
+    },
+    fetch: url => requests.push(url),
+  });
+  assert.equal(fields.disabled, false);
+  assert.equal(typeof listeners["tg-continue:click"], "function");
+  assert.equal(typeof listeners["tg-login-form:submit"], "function");
+  assert.deepEqual(requests, []);
+});
+
 test("SUSHI-TG-001: views/telegram/app.ejs renders cleanly and inline script parses with zero EJS tokens", () => {
   const tpl = fs.readFileSync(path.resolve("views/telegram/app.ejs"), "utf8");
   const rendered = ejs.render(tpl, { title: "Murakami Sushi · Telegram Ordering" });
   assert.ok(rendered.includes("telegram-web-app.js"));
+  assert.ok(rendered.includes("Continue with Telegram"));
+  assert.ok(rendered.includes('autocomplete="current-password"'));
+  assert.ok(rendered.includes('autocomplete="username"'));
   assert.ok(rendered.includes('id="view-menu"'));
   assert.ok(rendered.includes('id="view-cart"'));
   assert.ok(rendered.includes('id="view-payment"'));
