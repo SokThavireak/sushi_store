@@ -18,6 +18,7 @@ import {
   validateTelegramInitData,
   verifyTelegramSessionToken,
 } from "../services/telegramService.js";
+import { getBranchAvailabilityMap } from "../services/menuAvailability.js";
 
 const MAX_ITEM_QUANTITY = 99;
 
@@ -418,19 +419,32 @@ export const getTelegramBootstrap = async (req, res) => {
     ]);
 
     const availability = getPaymentAvailability(pool, env);
+    const requestedBranch = String(req.query?.branch || "").trim();
+    const matchedLoc = locationsRes.rows.find(
+      (l) => l.name === requestedBranch || String(l.id) === requestedBranch
+    );
+    const selectedBranch = matchedLoc ? matchedLoc.name : locationsRes.rows[0]?.name || null;
+    const branchAvailMap = await getBranchAvailabilityMap(pool, selectedBranch);
 
     return res.status(200).json({
       customer: req.tgUser,
       categories: categoriesRes.rows,
-      products: productsRes.rows.map((p) => ({
-        id: p.id,
-        name: p.name,
-        category: p.category,
-        price: Number(Number(p.price).toFixed(2)),
-        imageUrl: p.image_url || null,
-        isBestSeller: Boolean(p.is_best_seller),
-        description: p.description || null,
-      })),
+      selectedBranch,
+      products: productsRes.rows.map((p) => {
+        const entry = branchAvailMap.get(Number(p.id));
+        const isAvailable = entry ? entry.isAvailable : true;
+        return {
+          id: p.id,
+          name: p.name,
+          category: p.category,
+          price: Number(Number(p.price).toFixed(2)),
+          imageUrl: p.image_url || null,
+          isBestSeller: Boolean(p.is_best_seller),
+          description: p.description || null,
+          isAvailable,
+          availabilityStatus: isAvailable ? "AVAILABLE" : "SOLD_OUT",
+        };
+      }),
       locations: locationsRes.rows,
       cart,
       activeOrder,

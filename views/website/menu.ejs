@@ -13,6 +13,19 @@
       <p class="font-serif italic text-sand-muted text-base sm:text-lg mt-8 leading-relaxed">
         Pristine oceanic harvest seasoned with 10-year aged nikiri soy, fresh grated wasabi, and hand-pressed akasu sushi-meshi.
       </p>
+
+      <% if (typeof locations !== 'undefined' && locations.length > 0) { %>
+        <form method="GET" action="/menu" id="branch-menu-selector" class="mt-8 inline-flex flex-wrap items-center justify-center gap-3 px-5 py-3 bg-[#12141A] border border-gold/30">
+          <span class="text-[10px] uppercase tracking-[0.25em] text-gold font-sans">Ordering Branch</span>
+          <select name="branch" onchange="this.form.submit()" class="bg-[#0B0C10] text-[#F5F5F0] border border-white/15 px-3 py-1.5 text-xs tracking-wider focus:outline-none focus:border-gold">
+            <% locations.forEach(loc => { %>
+              <option value="<%= loc.name %>" <%= (typeof selectedBranch !== 'undefined' && selectedBranch === loc.name) ? 'selected' : '' %>>
+                <%= loc.name %>
+              </option>
+            <% }) %>
+          </select>
+        </form>
+      <% } %>
     </div>
 
     <!-- Category Filter Tabs with Active Gold Dot Indicator -->
@@ -70,12 +83,14 @@
               <!-- Dish Cards Grid -->
               <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-8">
                 <% categoryProducts.forEach(product => { %>
+                  <% const isSoldOut = product.is_available === false; %>
                   <div 
-                    class="dish-card group relative bg-[#12141A] border border-white/5 hover:border-gold/40 transition-all duration-700 flex flex-col justify-between"
+                    class="dish-card group relative bg-[#12141A] border <%= isSoldOut ? 'border-red-500/30 opacity-80' : 'border-white/5 hover:border-gold/40' %> transition-all duration-700 flex flex-col justify-between"
                     data-dish-id="<%= product.id %>"
                     data-dish-name="<%= product.name %>"
                     data-dish-price="<%= parseFloat(product.price).toFixed(2) %>"
                     data-dish-category="<%= product.category || category.name %>"
+                    data-dish-available="<%= isSoldOut ? 'false' : 'true' %>"
                     data-dish-image="<%= product.image_url || 'https://images.unsplash.com/photo-1579584425555-c3ce17fd4351?q=80&w=800' %>"
                     data-dish-desc="<%= product.description || 'Pristine ocean fish, seasoned sushi-meshi, brushed with master nikiri soy & yuzu essence.' %>"
                   >
@@ -85,11 +100,15 @@
                         src="<%= product.image_url || 'https://images.unsplash.com/photo-1579584425555-c3ce17fd4351?q=80&w=800' %>" 
                         alt="<%= product.name %>"
                         loading="lazy"
-                        class="w-full h-full object-cover"
+                        class="w-full h-full object-cover <%= isSoldOut ? 'grayscale opacity-60' : '' %>"
                       />
                       <div class="absolute inset-0 bg-gradient-to-t from-[#12141A] via-transparent to-black/30"></div>
 
-                      <% if (product.is_best_seller) { %>
+                      <% if (isSoldOut) { %>
+                        <span class="absolute top-4 right-4 text-[10px] font-sans font-bold tracking-[0.2em] text-red-200 uppercase bg-red-900/90 px-3 py-1 backdrop-blur-md border border-red-400/50">
+                          Sold Out
+                        </span>
+                      <% } else if (product.is_best_seller) { %>
                         <span class="absolute top-4 left-4 text-[10px] font-sans tracking-[0.2em] text-gold uppercase bg-gold/15 px-2.5 py-1 backdrop-blur-md border border-gold/40">
                           Signature
                         </span>
@@ -115,18 +134,29 @@
 
                       <!-- Action Button -->
                       <div class="pt-4 border-t border-white/5 flex items-center justify-between">
-                        <span class="text-[10px] tracking-[0.2em] uppercase text-sand-muted font-sans">
-                          Portion Servie
+                        <span class="text-[10px] tracking-[0.2em] uppercase <%= isSoldOut ? 'text-red-400 font-bold' : 'text-sand-muted' %> font-sans">
+                          <%= isSoldOut ? ('Sold Out at ' + (typeof selectedBranch !== 'undefined' && selectedBranch ? selectedBranch : 'this branch')) : 'Portion Servie' %>
                         </span>
 
-                        <button 
-                          onclick="quickAddToBag(this)"
-                          title="Add to Dining Bag"
-                          class="px-4 py-2 border border-white/10 hover:border-gold hover:bg-gold hover:text-[#0B0C10] text-gold transition-all text-xs uppercase tracking-[0.18em] flex items-center gap-2"
-                        >
-                          <i class="fa-solid fa-plus text-[10px]"></i>
-                          <span>Order</span>
-                        </button>
+                        <% if (isSoldOut) { %>
+                          <button
+                            type="button"
+                            disabled
+                            class="px-4 py-2 border border-red-500/30 bg-red-950/40 text-red-300 cursor-not-allowed text-xs uppercase tracking-[0.18em] flex items-center gap-2"
+                          >
+                            <i class="fa-solid fa-ban text-[10px]"></i>
+                            <span>Sold Out</span>
+                          </button>
+                        <% } else { %>
+                          <button 
+                            onclick="quickAddToBag(this)"
+                            title="Add to Dining Bag"
+                            class="px-4 py-2 border border-white/10 hover:border-gold hover:bg-gold hover:text-[#0B0C10] text-gold transition-all text-xs uppercase tracking-[0.18em] flex items-center gap-2"
+                          >
+                            <i class="fa-solid fa-plus text-[10px]"></i>
+                            <span>Order</span>
+                          </button>
+                        <% } %>
                       </div>
                     </div>
 

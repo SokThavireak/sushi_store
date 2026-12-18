@@ -7,6 +7,11 @@ import {
   isOrderPaidNeedingReconciliation,
 } from "../services/paymentWorkflow.js";
 import { createTelegramLinkToken } from "../services/telegramService.js";
+import {
+  annotateProductsWithBranchAvailability,
+  getBranchAvailabilityMap,
+  validateCartForBranchAvailability,
+} from "../services/menuAvailability.js";
 
 const router = express.Router();
 
@@ -42,11 +47,45 @@ router.get("/api/offers", async (req, res) => {
 
 router.get("/api/menu", async (req, res) => {
   try {
-    const productsRes = await pool.query("SELECT * FROM products ORDER BY id ASC");
-    const categoriesRes = await pool.query("SELECT * FROM categories ORDER BY id ASC");
-    res.json({ products: productsRes.rows, categories: categoriesRes.rows });
+    const [productsRes, categoriesRes, locationsRes] = await Promise.all([
+      pool.query("SELECT * FROM products ORDER BY id ASC"),
+      pool.query("SELECT * FROM categories ORDER BY id ASC"),
+      pool.query("SELECT * FROM locations ORDER BY id ASC"),
+    ]);
+    const locations = locationsRes.rows;
+    const requestedBranch = String(req.query.branch || "").trim();
+    const matched = locations.find(
+      (l) => l.name === requestedBranch || String(l.id) === requestedBranch
+    );
+    const selectedBranch = matched ? matched.name : locations[0]?.name || null;
+    const availMap = await getBranchAvailabilityMap(pool, selectedBranch);
+    const products = annotateProductsWithBranchAvailability(productsRes.rows, availMap, selectedBranch);
+    res.json({ products, categories: categoriesRes.rows, locations, selectedBranch });
   } catch (err) {
     res.status(500).json({ error: "Database Error" });
+  }
+});
+
+router.get("/api/cart/validate-branch", checkAuthenticated, async (req, res) => {
+  try {
+    const branchName = String(req.query.branch || "").trim();
+    if (!branchName) {
+      return res.status(400).json({ error: "Branch is required." });
+    }
+    const cartRes = await pool.query(
+      `SELECT c.product_id, c.quantity, p.name, p.price
+       FROM cart c
+       JOIN products p ON c.product_id = p.id
+       WHERE c.user_id = $1`,
+      [req.user.id]
+    );
+    const validation = await validateCartForBranchAvailability(pool, {
+      branchName,
+      cartItems: cartRes.rows,
+    });
+    return res.status(validation.ok ? 200 : 200).json(validation);
+  } catch (err) {
+    res.status(500).json({ error: "Unable to validate cart availability." });
   }
 });
 
@@ -189,12 +228,26 @@ router.get("/", async (req, res) => {
 // Menu Page
 router.get("/menu", async (req, res) => {
   try {
-    const productsRes = await pool.query("SELECT * FROM products ORDER BY id ASC");
-    const categoriesRes = await pool.query("SELECT * FROM categories ORDER BY id ASC");
+    const [productsRes, categoriesRes, locationsRes] = await Promise.all([
+      pool.query("SELECT * FROM products ORDER BY id ASC"),
+      pool.query("SELECT * FROM categories ORDER BY id ASC"),
+      pool.query("SELECT * FROM locations ORDER BY id ASC"),
+    ]);
+    const locations = locationsRes.rows;
+    const requestedBranch = String(req.query.branch || "").trim();
+    const matched = locations.find(
+      (l) => l.name === requestedBranch || String(l.id) === requestedBranch
+    );
+    const selectedBranch = matched ? matched.name : locations[0]?.name || null;
+    const availMap = await getBranchAvailabilityMap(pool, selectedBranch);
+    const products = annotateProductsWithBranchAvailability(productsRes.rows, availMap, selectedBranch);
+
     res.render("website/menu", {
       title: "Our Menu - Murakami Sushi",
-      products: productsRes.rows,
+      products,
       categories: categoriesRes.rows,
+      locations,
+      selectedBranch,
       layout: "layouts",
     });
   } catch (err) {
@@ -359,12 +412,31 @@ router.get("/register", (req, res) => {
 // Staff Menu Page
 router.get("/staff/menu", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff", "cashier"]), async (req, res) => {
   try {
-    const productsRes = await pool.query("SELECT * FROM products ORDER BY id ASC");
-    const categoriesRes = await pool.query("SELECT * FROM categories ORDER BY id ASC");
+    const [productsRes, categoriesRes, locationsRes] = await Promise.all([
+      pool.query("SELECT * FROM products ORDER BY id ASC"),
+      pool.query("SELECT * FROM categories ORDER BY id ASC"),
+      pool.query("SELECT * FROM locations ORDER BY id ASC"),
+    ]);
+    const locations = locationsRes.rows;
+    let selectedBranch = null;
+    if (["store_manager", "staff", "cashier"].includes(req.user.role) && req.user.assigned_location_id) {
+      const assigned = locations.find((l) => String(l.id) === String(req.user.assigned_location_id));
+      selectedBranch = assigned ? assigned.name : null;
+    } else if (req.query.branch) {
+      const matched = locations.find((l) => l.name === req.query.branch || String(l.id) === String(req.query.branch));
+      selectedBranch = matched ? matched.name : req.query.branch;
+    } else if (locations.length > 0) {
+      selectedBranch = locations[0].name;
+    }
+    const availMap = await getBranchAvailabilityMap(pool, selectedBranch);
+    const products = annotateProductsWithBranchAvailability(productsRes.rows, availMap, selectedBranch);
+
     res.render("website/menu_staff", {
       title: "Staff POS - Murakami Sushi",
-      products: productsRes.rows,
+      products,
       categories: categoriesRes.rows,
+      locations,
+      selectedBranch,
       layout: "layouts",
     });
   } catch (err) {

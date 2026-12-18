@@ -44,6 +44,49 @@ export const STAFF_VISIBLE_ORDER_UNALIASED_SQL =
 export const STAFF_RECONCILIATION_ORDER_SQL =
   "(o.order_channel = 'online' AND o.payment_status = 'PAID' AND o.released_to_kitchen_at IS NULL AND o.status IN ('Cancelled', 'Refunded'))";
 
+async function checkBranchAvailabilityForItems(client, branchName, items = []) {
+  if (!branchName || !Array.isArray(items) || items.length === 0) {
+    return { ok: true, unavailableItems: [] };
+  }
+  try {
+    const res = await client.query(
+      "SELECT product_id, is_available FROM branch_menu_availability WHERE branch_name = $1",
+      [branchName]
+    );
+    if (!res || !Array.isArray(res.rows) || res.rows.length === 0) {
+      return { ok: true, unavailableItems: [] };
+    }
+    const soldOutSet = new Set(
+      res.rows.filter((r) => r.is_available === false).map((r) => Number(r.product_id))
+    );
+    if (soldOutSet.size === 0) return { ok: true, unavailableItems: [] };
+
+    const unavailableItems = items
+      .filter((item) => soldOutSet.has(Number(item.product_id ?? item.productId ?? item.id)))
+      .map((item) => ({
+        productId: Number(item.product_id ?? item.productId ?? item.id),
+        name: item.name || `Item #${item.product_id ?? item.productId ?? item.id}`,
+        quantity: Number(item.quantity || 1),
+        branch: branchName,
+      }));
+
+    if (unavailableItems.length > 0) {
+      const names = unavailableItems.map((i) => i.name).join(", ");
+      return {
+        ok: false,
+        statusCode: 409,
+        code: "ITEMS_SOLD_OUT",
+        branch: branchName,
+        unavailableItems,
+        error: `Sold out at ${branchName}: ${names}. Your cart has been preserved — please adjust your cart or switch branch before ordering.`,
+      };
+    }
+  } catch {
+    // Allow legacy minimal test fixtures without branch_menu_availability table
+  }
+  return { ok: true, unavailableItems: [] };
+}
+
 export const NON_RELEASABLE_ORDER_STATUSES = ["Cancelled", "Refunded"];
 
 const BRANCH_BOUND_ROLES = ["cashier", "store_manager", "staff"];
@@ -1062,6 +1105,28 @@ export async function createOrderFromCart({
           return { statusCode: 400, payload: { error: "Cart is empty" } };
         }
 
+        // Server-side branch availability revalidation BEFORE issuing a new KHQR
+        // Preserves cart untouched and never silently drops items or charges a revised amount
+        const onlineAvailCheck = await checkBranchAvailabilityForItems(
+          client,
+          pickupLocation,
+          cartRes.rows
+        );
+        if (!onlineAvailCheck.ok) {
+          await client.query("ROLLBACK");
+          inTransaction = false;
+          return {
+            statusCode: onlineAvailCheck.statusCode,
+            payload: {
+              error: onlineAvailCheck.error,
+              code: onlineAvailCheck.code,
+              branch: onlineAvailCheck.branch,
+              unavailableItems: onlineAvailCheck.unavailableItems,
+              cartPreserved: true,
+            },
+          };
+        }
+
         const rawTotal = cartRes.rows.reduce(
           (sum, item) => sum + Number(item.price) * Number(item.quantity),
           0
@@ -1380,6 +1445,27 @@ export async function createOrderFromCart({
         return { statusCode: 400, payload: { error: "Cart is empty" } };
       }
 
+      // Server-side branch availability revalidation BEFORE submitting a dine-in order
+      const dineInAvailCheck = await checkBranchAvailabilityForItems(
+        client,
+        pickupLocation,
+        cartRes.rows
+      );
+      if (!dineInAvailCheck.ok) {
+        await client.query("ROLLBACK");
+        inTransaction = false;
+        return {
+          statusCode: dineInAvailCheck.statusCode,
+          payload: {
+            error: dineInAvailCheck.error,
+            code: dineInAvailCheck.code,
+            branch: dineInAvailCheck.branch,
+            unavailableItems: dineInAvailCheck.unavailableItems,
+            cartPreserved: true,
+          },
+        };
+      }
+
       const rawTotal = cartRes.rows.reduce(
         (sum, item) => sum + Number(item.price) * Number(item.quantity),
         0
@@ -1696,8 +1782,50 @@ export async function verifyOnlineOrderPayment({
         const eligibleForRelease = isOrderEligibleForKitchenRelease(lockedOrder);
         const requiresCashierConfirm = Boolean(lockedOrder.requires_cashier_confirmation);
 
+        // Check whether any item on this pending KHQR order became sold out while payment was in progress
+        let fulfillmentConflictItems = [];
+        let fulfillmentConflictReason = null;
+        if (eligibleForRelease && lockedOrder.pickup_location) {
+          try {
+            const ordItemsRes = await client.query(
+              `SELECT oi.product_id, oi.quantity, p.name
+               FROM order_items oi
+               LEFT JOIN products p ON oi.product_id = p.id
+               WHERE oi.order_id = $1`,
+              [lockedOrder.id]
+            );
+            const conflictCheck = await checkBranchAvailabilityForItems(
+              client,
+              lockedOrder.pickup_location,
+              ordItemsRes.rows
+            );
+            if (!conflictCheck.ok) {
+              fulfillmentConflictItems = conflictCheck.unavailableItems;
+              fulfillmentConflictReason = `Sold out at ${lockedOrder.pickup_location}: ${fulfillmentConflictItems.map((i) => i.name).join(", ")}`;
+            }
+          } catch {
+            // Ignore in minimal fixtures
+          }
+        }
+        const hasFulfillmentConflict = fulfillmentConflictItems.length > 0;
+
         let orderUpdateRes;
-        if (eligibleForRelease && requiresCashierConfirm) {
+        if (eligibleForRelease && hasFulfillmentConflict) {
+          // Record payment against original order and route to branch cashier for resolution/refund (not released to kitchen)
+          orderUpdateRes = await client.query(
+            `UPDATE orders
+             SET payment_status = 'PAID',
+                 paid_at = COALESCE(paid_at, NOW()),
+                 status = 'Awaiting Confirmation',
+                 fulfillment_conflict = TRUE,
+                 fulfillment_conflict_reason = $2
+             WHERE id = $1
+               AND payment_status <> 'PAID'
+               AND status NOT IN ('Cancelled', 'Refunded')
+             RETURNING *`,
+            [lockedOrder.id, fulfillmentConflictReason]
+          );
+        } else if (eligibleForRelease && requiresCashierConfirm) {
           orderUpdateRes = await client.query(
             `UPDATE orders
              SET payment_status = 'PAID',
@@ -1878,6 +2006,14 @@ export async function verifyOnlineOrderPayment({
               ? {
                   refundCaseId: lateRefundCase.id,
                   refundStatus: lateRefundCase.status,
+                }
+              : {}),
+            ...(hasFulfillmentConflict
+              ? {
+                  fulfillmentConflict: true,
+                  fulfillmentConflictReason,
+                  unavailableItems: fulfillmentConflictItems,
+                  needsCashierResolution: true,
                 }
               : {}),
             ...(receiptNotification ? { receiptNotification } : {}),

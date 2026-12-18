@@ -34,6 +34,10 @@ import {
   fetchBranchRefundQueue,
   fetchRefundReportSummary,
 } from "../services/refundWorkflow.js";
+import {
+  fetchStaffBranchMenuAvailability,
+  setBranchItemAvailability,
+} from "../services/menuAvailability.js";
 
 const app = express.Router();
 const saltRounds = 10;
@@ -190,6 +194,44 @@ app.get("/api/admin/refunds", checkAuthenticated, checkRole(["manager", "admin",
     const db = req.pool || pool;
     const data = await fetchBranchRefundQueue(db, req.query, req.user);
     res.json({ ...data, policy: REFUND_POLICY });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.get("/admin/menu-availability", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff", "cashier"]), async (req, res) => {
+  try {
+    const db = req.pool || pool;
+    const data = await fetchStaffBranchMenuAvailability(db, req.query, req.user);
+    res.render("admin/orders/menu_availability", {
+      title: "Branch Menu Availability",
+      ...data,
+      query: req.query,
+    });
+  } catch (err) { res.status(500).send("Server Error"); }
+});
+
+app.get("/api/admin/menu-availability", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff", "cashier"]), async (req, res) => {
+  try {
+    const db = req.pool || pool;
+    const data = await fetchStaffBranchMenuAvailability(db, req.query, req.user);
+    res.json(data);
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.patch("/api/admin/menu-availability/:productId", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff", "cashier"]), async (req, res) => {
+  try {
+    const db = req.pool || pool;
+    const result = await setBranchItemAvailability({
+      pool: db,
+      branchName: req.body.branch_name || req.body.branch,
+      productId: req.params.productId,
+      isAvailable: req.body.is_available === true || req.body.is_available === "true",
+      actor: req.user,
+      ip: req.ip,
+    });
+    if (!result.ok) {
+      return res.status(result.statusCode).json({ error: result.error, ...(result.code ? { code: result.code } : {}) });
+    }
+    res.status(200).json({ success: true, ...result });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
