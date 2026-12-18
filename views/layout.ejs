@@ -1,3 +1,109 @@
+<%
+  const currentUserRole = (typeof user !== 'undefined' && user && user.role) ? user.role : null;
+  const hasRole = (roles) => !roles || (currentUserRole !== null && roles.includes(currentUserRole));
+
+  const topNavItems = [
+    {
+      href: '/admin/dashboard',
+      label: 'Dashboard',
+      icon: 'fa-solid fa-chart-pie',
+      roles: ['manager', 'admin', 'cashier', 'store_manager'],
+    },
+    {
+      href: '/staff/menu',
+      label: 'Menu Staff',
+      icon: 'fa-solid fa-utensils',
+      roles: ['manager', 'admin', 'store_manager', 'cashier'],
+    },
+    {
+      href: '/admin/orders',
+      label: 'Orders',
+      icon: 'fa-solid fa-cart-shopping',
+      roles: null,
+    },
+  ].filter((item) => hasRole(item.roles));
+
+  const navGroups = [
+    {
+      id: 'stock-management',
+      label: 'Stock Management',
+      icon: 'fa-solid fa-boxes-stacked',
+      children: [
+        {
+          href: '/manager/daily-stock',
+          label: 'Daily Stock',
+          icon: 'fa-solid fa-clipboard-check',
+          roles: ['store_manager', 'admin', 'manager'],
+        },
+        {
+          href: '/admin/stock',
+          label: 'Stock Requests',
+          icon: 'fa-solid fa-boxes-stacked',
+          roles: ['admin', 'manager', 'store_manager'],
+        },
+        {
+          href: '/admin/stock/menu',
+          label: 'Stock Menu',
+          icon: 'fa-solid fa-clipboard-list',
+          roles: ['admin', 'manager'],
+        },
+        {
+          href: '/manager/daily-stock/history',
+          label: 'Stock History',
+          icon: 'fa-solid fa-clock-rotate-left',
+          roles: ['admin', 'manager'],
+        },
+      ],
+    },
+    {
+      id: 'catalog',
+      label: 'Catalog',
+      icon: 'fa-solid fa-box',
+      children: [
+        {
+          href: '/admin/inventory',
+          label: 'Inventory',
+          icon: 'fa-solid fa-box',
+          roles: ['manager', 'admin'],
+        },
+        {
+          href: '/admin/category',
+          label: 'Category',
+          icon: 'fa-solid fa-tags',
+          roles: ['manager', 'admin'],
+        },
+      ],
+    },
+    {
+      id: 'administration',
+      label: 'Administration',
+      icon: 'fa-solid fa-sliders',
+      children: [
+        {
+          href: '/admin/locations',
+          label: 'Locations',
+          icon: 'fa-solid fa-map-location-dot',
+          roles: ['admin'],
+        },
+        {
+          href: '/admin/users',
+          label: 'Users',
+          icon: 'fa-solid fa-users',
+          roles: ['admin'],
+        },
+        {
+          href: '/admin/reports',
+          label: 'Reports',
+          icon: 'fa-solid fa-file-invoice',
+          roles: ['admin', 'manager', 'store_manager'],
+        },
+      ],
+    },
+  ].map((group) => ({
+    ...group,
+    visibleChildren: group.children.filter((child) => hasRole(child.roles)),
+  })).filter((group) => group.visibleChildren.length > 0);
+%>
 <!DOCTYPE html>
 <html lang="en">
 
@@ -62,12 +168,12 @@
 
   <div id="sidebar-overlay" onclick="toggleSidebar()" class="fixed inset-0 bg-black/50 z-40 hidden lg:hidden transition-opacity duration-300 opacity-0"></div>
 
-  <aside id="sidebar" class="absolute inset-y-0 left-0 z-50 w-64 bg-white dark:bg-gray-900/95 border-r border-gray-200 dark:border-gray-800 text-gray-600 dark:text-gray-400 flex flex-col flex-shrink-0 transform -translate-x-full transition-transform duration-300 lg:relative lg:translate-x-0 lg:inset-auto shadow-2xl lg:shadow-none">
+  <aside id="sidebar" aria-label="Staff navigation" class="absolute inset-y-0 left-0 z-50 w-64 bg-white dark:bg-gray-900/95 border-r border-gray-200 dark:border-gray-800 text-gray-600 dark:text-gray-400 flex flex-col flex-shrink-0 transform -translate-x-full transition-transform duration-300 lg:relative lg:translate-x-0 lg:inset-auto shadow-2xl lg:shadow-none">
     <div class="p-6 text-gray-900 dark:text-white font-bold text-xl flex items-center gap-3 justify-between lg:justify-start">
       <div class="flex items-center gap-3">
         <i class="fa-solid fa-layer-group text-orange-500"></i>Murakami<span class="text-orange-500">.</span>
       </div>
-      <button onclick="toggleSidebar()" class="lg:hidden text-gray-500 dark:text-gray-400 hover:text-gray-800 dark:hover:text-white">
+      <button type="button" onclick="toggleSidebar()" aria-label="Close sidebar" class="lg:hidden text-gray-500 dark:text-gray-400 hover:text-gray-800 dark:hover:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 rounded-lg p-1">
         <i class="fa-solid fa-xmark text-2xl"></i>
       </button>
     </div>
@@ -79,97 +185,61 @@
       </div>
     </div>
 
-    <nav class="flex-1 overflow-y-auto px-4 space-y-2 custom-scroll">
-      <a href="/" class="flex items-center gap-3 px-4 py-3 bg-orange-600 dark:bg-orange-700 text-white hover:bg-orange-700 dark:hover:bg-orange-800 rounded-xl transition-all duration-200 mb-6 shadow-lg shadow-orange-900/20 group">
+    <nav class="flex-1 overflow-y-auto px-4 space-y-2 custom-scroll" aria-label="Primary staff menu">
+      <a href="/" data-sidebar-link class="flex items-center gap-3 px-4 py-3 bg-orange-600 dark:bg-orange-700 text-white hover:bg-orange-700 dark:hover:bg-orange-800 rounded-xl transition-all duration-200 mb-6 shadow-lg shadow-orange-900/20 group focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-500">
         <i class="fa-solid fa-globe w-5 text-center group-hover:rotate-12 transition-transform"></i>
         <span class="font-semibold">Website Home</span>
       </a>
 
-      <% if (typeof user !=='undefined' && (user.role==='manager' || user.role==='admin' || user.role==='store_manager' || user.role==='cashier' )) { %>
-        <a href="/staff/menu" class="flex items-center gap-3 px-4 py-3 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 hover:text-orange-500 rounded-xl transition-all duration-200 group">
-          <i class="fa-solid fa-utensils w-5 text-center group-hover:scale-110 transition-transform"></i>
-          <span>Menu Staff</span>
+      <% topNavItems.forEach((item) => { %>
+        <a href="<%= item.href %>" data-sidebar-link class="flex items-center gap-3 px-4 py-3 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 hover:text-orange-500 rounded-xl transition-all duration-200 group focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-500">
+          <i class="<%= item.icon %> w-5 text-center group-hover:scale-110 transition-transform"></i>
+          <span><%= item.label %></span>
         </a>
-      <% } %>
+      <% }); %>
 
-      <% if (typeof user !=='undefined' && (user.role==='manager' || user.role==='admin' || user.role==='cashier' || user.role==='store_manager' )) { %>
-        <a href="/admin/dashboard" class="flex items-center gap-3 px-4 py-3 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 hover:text-orange-500 rounded-xl transition-all duration-200 group">
-          <i class="fa-solid fa-chart-pie w-5 text-center group-hover:scale-110 transition-transform"></i>
-          <span>Dashboard</span>
-        </a>
-      <% } %>
-
-      <% if (typeof user !=='undefined' && (user.role==='manager' || user.role==='admin' )) { %>
-        <a href="/admin/inventory" class="flex items-center gap-3 px-4 py-3 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 hover:text-orange-500 rounded-xl transition-all duration-200 group">
-          <i class="fa-solid fa-box w-5 text-center group-hover:scale-110 transition-transform"></i>
-          <span>Inventory</span>
-        </a>
-      <% } %>
-
-      <% if (typeof user !=='undefined' && (user.role==='manager' || user.role==='admin' )) { %>
-        <a href="/admin/category" class="flex items-center gap-3 px-4 py-3 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 hover:text-orange-500 rounded-xl transition-all duration-200 group">
-          <i class="fa-solid fa-tags w-5 text-center group-hover:scale-110 transition-transform"></i>
-          <span>Category</span>
-        </a>
-      <% } %>
-
-      <% if (typeof user !=='undefined' && user.role==='admin' ) { %>
-        <a href="/admin/locations" class="flex items-center gap-3 px-4 py-3 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 hover:text-orange-500 rounded-xl transition-all duration-200 group">
-          <i class="fa-solid fa-map-location-dot w-5 text-center group-hover:scale-110 transition-transform"></i>
-          <span>Locations</span>
-        </a>
-      <% } %>
-
-      <% if (typeof user !=='undefined' && user.role==='admin' ) { %>
-        <a href="/admin/users" class="flex items-center gap-3 px-4 py-3 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 hover:text-orange-500 rounded-xl transition-all duration-200 group">
-          <i class="fa-solid fa-users w-5 text-center group-hover:scale-110 transition-transform"></i>
-          <span>Users</span>
-        </a>
-      <% } %>
-
-      <a href="/admin/orders" class="flex items-center gap-3 px-4 py-3 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 hover:text-orange-500 rounded-xl transition-all duration-200 group">
-        <i class="fa-solid fa-cart-shopping w-5 text-center group-hover:scale-110 transition-transform"></i>
-        <span>Orders</span>
-      </a>
-
-      <% if (typeof user !=='undefined' && (user.role==='admin' || user.role==='manager' || user.role==='store_manager' )) { %>
-        <a href="/admin/reports" class="flex items-center gap-3 px-4 py-3 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 hover:text-orange-500 rounded-xl transition-all duration-200 group">
-          <i class="fa-solid fa-file-invoice w-5 text-center group-hover:scale-110 transition-transform"></i>
-          <span>Reports</span>
-        </a>
-      <% } %>
-
-      <% if (typeof user !=='undefined' && (user.role==='admin' || user.role==='manager' || user.role==='store_manager' )) { %>
-        <a href="/admin/stock" class="flex items-center gap-3 px-4 py-3 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 hover:text-orange-500 rounded-xl transition-all duration-200 group">
-          <i class="fa-solid fa-boxes-stacked w-5 text-center group-hover:scale-110 transition-transform"></i>
-          <span>Stock Requests</span>
-        </a>
-      <% } %>
-
-      <% if (typeof user !=='undefined' && (user.role==='admin' || user.role==='manager' )) { %>
-        <a href="/admin/stock/menu" class="flex items-center gap-3 px-4 py-3 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 hover:text-orange-500 rounded-xl transition-all duration-200 group">
-          <i class="fa-solid fa-clipboard-list w-5 text-center group-hover:scale-110 transition-transform"></i>
-          <span>Stock Menu</span>
-        </a>
-      <% } %>
-
-      <% if (typeof user !=='undefined' && (user.role==='store_manager' || user.role==='admin' || user.role==='manager' )) { %>
-        <a href="/manager/daily-stock" class="flex items-center gap-3 px-4 py-3 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 hover:text-orange-500 rounded-xl transition-all duration-200 group">
-          <i class="fa-solid fa-clipboard-check w-5 text-center group-hover:scale-110 transition-transform"></i>
-          <span>Daily Stock</span>
-        </a>
-      <% } %>
-
-      <% if (typeof user !=='undefined' && (user.role==='admin' || user.role==='manager' )) { %>
-        <a href="/manager/daily-stock/history" class="flex items-center gap-3 px-4 py-3 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 hover:text-orange-500 rounded-xl transition-all duration-200 group">
-          <i class="fa-solid fa-clock-rotate-left w-5 text-center group-hover:scale-110 transition-transform"></i>
-          <span>Stock History</span>
-        </a>
-      <% } %>
+      <% navGroups.forEach((group) => { %>
+        <% if (group.visibleChildren.length === 1) { %>
+          <% const singleItem = group.visibleChildren[0]; %>
+          <a href="<%= singleItem.href %>" data-sidebar-link class="flex items-center gap-3 px-4 py-3 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 hover:text-orange-500 rounded-xl transition-all duration-200 group focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-500">
+            <i class="<%= singleItem.icon %> w-5 text-center group-hover:scale-110 transition-transform"></i>
+            <span><%= singleItem.label %></span>
+          </a>
+        <% } else { %>
+          <div class="sidebar-group" data-sidebar-group="<%= group.id %>">
+            <button
+              type="button"
+              class="sidebar-group-toggle w-full flex items-center justify-between gap-2 px-4 py-3 text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 hover:text-orange-500 rounded-xl transition-all duration-200 group focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-500"
+              aria-expanded="false"
+              aria-controls="sidebar-group-<%= group.id %>"
+              data-group-toggle="<%= group.id %>"
+            >
+              <span class="flex items-center gap-3 min-w-0">
+                <i class="<%= group.icon %> w-5 text-center group-hover:scale-110 transition-transform"></i>
+                <span class="truncate"><%= group.label %></span>
+              </span>
+              <i class="fa-solid fa-chevron-down text-xs text-gray-400 transition-transform duration-200" data-group-chevron aria-hidden="true"></i>
+            </button>
+            <div
+              id="sidebar-group-<%= group.id %>"
+              class="sidebar-group-items mt-1 ml-4 pl-3 border-l border-gray-200 dark:border-gray-800 space-y-1 hidden"
+              data-group-panel="<%= group.id %>"
+              hidden
+            >
+              <% group.visibleChildren.forEach((child) => { %>
+                <a href="<%= child.href %>" data-sidebar-link class="flex items-center gap-3 px-3 py-2.5 text-sm text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800 hover:text-orange-500 rounded-xl transition-all duration-200 group focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-500">
+                  <i class="<%= child.icon %> w-5 text-center group-hover:scale-110 transition-transform"></i>
+                  <span><%= child.label %></span>
+                </a>
+              <% }); %>
+            </div>
+          </div>
+        <% } %>
+      <% }); %>
     </nav>
 
     <div class="p-4 border-t border-gray-200 dark:border-gray-800">
-      <a href="/logout" class="flex items-center gap-3 px-4 py-3 text-red-500 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/20 hover:text-red-600 dark:hover:text-red-300 rounded-lg transition">
+      <a href="/logout" class="flex items-center gap-3 px-4 py-3 text-red-500 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/20 hover:text-red-600 dark:hover:text-red-300 rounded-lg transition focus:outline-none focus-visible:ring-2 focus-visible:ring-red-500">
         <i class="fa-solid fa-right-from-bracket w-5 text-center"></i> Logout
       </a>
     </div>
@@ -178,7 +248,7 @@
   <main class="flex-1 flex flex-col overflow-hidden w-full bg-gray-50 dark:bg-gray-900/95 transition-colors">
     <header class="h-16 lg:h-20 bg-white dark:bg-gray-900/95 border-b border-gray-200 dark:border-gray-800 flex items-center justify-between px-4 lg:px-8 transition-colors duration-300">
       <div class="flex items-center gap-4">
-        <button onclick="toggleSidebar()" class="lg:hidden text-gray-600 dark:text-gray-200 hover:text-orange-600 dark:hover:text-orange-400 focus:outline-none transition-transform active:scale-95">
+        <button type="button" onclick="toggleSidebar()" aria-label="Open sidebar" class="lg:hidden text-gray-600 dark:text-gray-200 hover:text-orange-600 dark:hover:text-orange-400 focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-500 rounded-lg p-1 transition-transform active:scale-95">
           <i class="fa-solid fa-bars text-2xl"></i>
         </button>
         <h2 class="text-xl lg:text-2xl font-bold text-gray-900 dark:text-white">
@@ -186,7 +256,7 @@
         </h2>
       </div>
 
-      <button onclick="toggleTheme()" class="w-10 h-10 flex items-center justify-center text-gray-500 dark:text-gray-400 hover:text-orange-600 dark:hover:text-orange-400 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-full transition-colors focus:outline-none">
+      <button type="button" onclick="toggleTheme()" aria-label="Toggle theme" class="w-10 h-10 flex items-center justify-center text-gray-500 dark:text-gray-400 hover:text-orange-600 dark:hover:text-orange-400 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-full transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-orange-500">
         <i id="theme-icon" class="fa-solid fa-moon text-lg"></i>
       </button>
     </header>
@@ -227,38 +297,42 @@
       }
     }
 
-    document.addEventListener('DOMContentLoaded', () => {
-      const icon = document.getElementById('theme-icon');
-      if (document.documentElement.classList.contains('dark') && icon) {
-        icon.classList.remove('fa-moon');
-        icon.classList.add('fa-sun');
+    function setSidebarGroupExpanded(groupEl, expanded) {
+      if (!groupEl) return;
+      const toggleBtn = groupEl.querySelector('[data-group-toggle]');
+      const panel = groupEl.querySelector('[data-group-panel]');
+      const chevron = groupEl.querySelector('[data-group-chevron]');
+      if (toggleBtn) {
+        toggleBtn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
       }
-    });
-
-    function filterSidebar() {
-      const query = document.getElementById('sidebar-search').value.toLowerCase();
-      const sidebarNav = document.querySelector('#sidebar nav');
-      const links = sidebarNav.querySelectorAll('a');
-
-      links.forEach(link => {
-        const text = link.innerText.toLowerCase();
-        if (text.includes(query)) {
-          link.style.display = '';
-        } else {
-          link.style.display = 'none';
-        }
-      });
+      if (panel) {
+        panel.hidden = !expanded;
+        panel.classList.toggle('hidden', !expanded);
+      }
+      if (chevron) {
+        chevron.classList.toggle('rotate-180', expanded);
+      }
     }
 
-    document.addEventListener("DOMContentLoaded", () => {
+    function syncActiveSidebarLink() {
       const currentPath = window.location.pathname;
-      const sidebarLinks = document.querySelectorAll('#sidebar nav a');
+      const sidebarNav = document.querySelector('#sidebar nav');
+      if (!sidebarNav) return;
+
+      const sidebarLinks = sidebarNav.querySelectorAll('a[data-sidebar-link]');
       let bestMatch = null;
 
-      sidebarLinks.forEach(link => {
+      sidebarLinks.forEach((link) => {
         const linkHref = link.getAttribute('href');
-        
-        if (!linkHref || linkHref === '/') return; 
+        link.removeAttribute('aria-current');
+        if (linkHref && linkHref !== '/') {
+          link.classList.remove('text-orange-500', 'bg-orange-50', 'dark:bg-gray-800');
+          link.classList.add('text-gray-600', 'dark:text-gray-300');
+          const icon = link.querySelector('i');
+          if (icon) icon.classList.remove('scale-110');
+        }
+
+        if (!linkHref || linkHref === '/') return;
 
         if (currentPath === linkHref || currentPath.startsWith(linkHref + '/')) {
           if (!bestMatch || linkHref.length > bestMatch.getAttribute('href').length) {
@@ -267,15 +341,86 @@
         }
       });
 
+      const groups = sidebarNav.querySelectorAll('[data-sidebar-group]');
+      groups.forEach((groupEl) => {
+        const containsActive = Boolean(bestMatch && groupEl.contains(bestMatch));
+        setSidebarGroupExpanded(groupEl, containsActive);
+      });
+
       if (bestMatch) {
         bestMatch.classList.remove('text-gray-600', 'dark:text-gray-300');
-        bestMatch.classList.add('text-orange-500', 'bg-orange-50', 'dark:bg-gray-800'); 
-        
+        bestMatch.classList.add('text-orange-500', 'bg-orange-50', 'dark:bg-gray-800');
+        bestMatch.setAttribute('aria-current', 'page');
+
         const icon = bestMatch.querySelector('i');
         if (icon) {
-           icon.classList.add('scale-110');
+          icon.classList.add('scale-110');
         }
       }
+    }
+
+    function filterSidebar() {
+      const searchInput = document.getElementById('sidebar-search');
+      const query = searchInput ? searchInput.value.trim().toLowerCase() : '';
+      const sidebarNav = document.querySelector('#sidebar nav');
+      if (!sidebarNav) return;
+
+      const directLinks = sidebarNav.querySelectorAll(':scope > a[data-sidebar-link]');
+      directLinks.forEach((link) => {
+        const text = (link.textContent || '').toLowerCase();
+        link.style.display = (!query || text.includes(query)) ? '' : 'none';
+      });
+
+      const groups = sidebarNav.querySelectorAll('[data-sidebar-group]');
+      groups.forEach((groupEl) => {
+        const toggleBtn = groupEl.querySelector('[data-group-toggle]');
+        const groupLabel = toggleBtn ? (toggleBtn.textContent || '').toLowerCase() : '';
+        const childLinks = groupEl.querySelectorAll('a[data-sidebar-link]');
+
+        if (!query) {
+          groupEl.style.display = '';
+          childLinks.forEach((link) => { link.style.display = ''; });
+          const hasActive = Boolean(groupEl.querySelector('a[aria-current="page"]'));
+          setSidebarGroupExpanded(groupEl, hasActive);
+          return;
+        }
+
+        let anyChildMatches = false;
+        const groupMatches = groupLabel.includes(query);
+        childLinks.forEach((link) => {
+          const text = (link.textContent || '').toLowerCase();
+          const matched = groupMatches || text.includes(query);
+          link.style.display = matched ? '' : 'none';
+          if (matched) anyChildMatches = true;
+        });
+
+        groupEl.style.display = anyChildMatches ? '' : 'none';
+        if (anyChildMatches) {
+          setSidebarGroupExpanded(groupEl, true);
+        }
+      });
+    }
+
+    document.addEventListener('DOMContentLoaded', () => {
+      const icon = document.getElementById('theme-icon');
+      if (document.documentElement.classList.contains('dark') && icon) {
+        icon.classList.remove('fa-moon');
+        icon.classList.add('fa-sun');
+      }
+
+      document.querySelectorAll('[data-group-toggle]').forEach((toggleBtn) => {
+        toggleBtn.addEventListener('click', () => {
+          const groupEl = toggleBtn.closest('[data-sidebar-group]');
+          const isExpanded = toggleBtn.getAttribute('aria-expanded') === 'true';
+          setSidebarGroupExpanded(groupEl, !isExpanded);
+        });
+      });
+
+      syncActiveSidebarLink();
+    });
+
+    window.addEventListener('pageshow', () => {
+      syncActiveSidebarLink();
     });
   </script>
 </body>
