@@ -139,15 +139,15 @@
 
   <main class="max-w-4xl mx-auto px-4 pt-4">
     <section id="tg-login" class="max-w-sm mx-auto pt-5 pb-8">
-      <h1 class="font-serif text-4xl text-center">Customer login</h1>
-      <p class="text-sm text-sand-muted text-center mt-2 mb-6">Sign in to see your cart and pickup orders.</p>
+      <h1 id="tg-auth-title" class="font-serif text-4xl text-center">Customer login</h1>
+      <p id="tg-auth-subtitle" class="text-sm text-sand-muted text-center mt-2 mb-6">Sign in to see your cart and pickup orders.</p>
       <p id="tg-auth-error-msg" role="alert" class="text-sm text-gold-light text-center mb-4"></p>
       <form id="tg-login-form" method="post">
         <fieldset id="tg-login-fields" disabled class="disabled:opacity-60">
           <button type="button" id="tg-continue" class="w-full bg-gold text-canvas py-3 text-sm font-semibold">
             <i class="fa-brands fa-telegram mr-2" aria-hidden="true"></i>Continue with Telegram
           </button>
-          <div class="flex items-center gap-3 my-5 text-xs text-sand-muted">
+          <div id="tg-login-divider" class="flex items-center gap-3 my-5 text-xs text-sand-muted">
             <span class="flex-1 border-t border-white/10"></span>or use your store account<span class="flex-1 border-t border-white/10"></span>
           </div>
           <label for="tg-email" class="text-sm">Email</label>
@@ -156,7 +156,16 @@
           <label for="tg-password" class="text-sm">Password</label>
           <input id="tg-password" type="password" autocomplete="current-password" required maxlength="1024"
             class="block w-full bg-canvas-card border border-white/20 focus:border-gold outline-none p-3 mt-1 mb-5">
-          <button type="submit" class="w-full border border-gold text-gold py-3 text-sm font-semibold">Log in with email</button>
+          <div id="tg-confirm-wrap" class="hidden">
+            <label for="tg-confirm" class="text-sm">Confirm password</label>
+            <input id="tg-confirm" type="password" autocomplete="new-password" disabled required maxlength="72"
+              class="block w-full bg-canvas-card border border-white/20 focus:border-gold outline-none p-3 mt-1 mb-5">
+          </div>
+          <button id="tg-email-submit" type="submit" class="w-full border border-gold text-gold py-3 text-sm font-semibold">Log in with email</button>
+          <p class="text-center text-sm text-sand-muted mt-2">
+            <span id="tg-switch-prompt">Don’t have an account?</span>
+            <button id="tg-switch-auth" type="button" class="py-3 px-1 text-gold font-semibold underline underline-offset-4">Sign Up</button>
+          </p>
         </fieldset>
       </form>
     </section>
@@ -923,11 +932,38 @@
       const fields = document.getElementById('tg-login-fields');
       const message = document.getElementById('tg-auth-error-msg');
       const password = document.getElementById('tg-password');
+      const confirmation = document.getElementById('tg-confirm');
+      const switchAuth = document.getElementById('tg-switch-auth');
+      let registering = false;
+      function setRegistration(enabled) {
+        registering = enabled;
+        message.textContent = '';
+        password.value = confirmation.value = '';
+        confirmation.disabled = !enabled;
+        confirmation.setCustomValidity('');
+        password.autocomplete = enabled ? 'new-password' : 'current-password';
+        password.minLength = enabled ? 6 : 1;
+        password.maxLength = enabled ? 72 : 1024;
+        document.getElementById('tg-auth-title').textContent = enabled ? 'Create account' : 'Customer login';
+        document.getElementById('tg-auth-subtitle').textContent = enabled
+          ? 'Use your email and a password of at least 6 characters.'
+          : 'Sign in to see your cart and pickup orders.';
+        document.getElementById('tg-continue').classList.toggle('hidden', enabled);
+        document.getElementById('tg-login-divider').classList.toggle('hidden', enabled);
+        document.getElementById('tg-confirm-wrap').classList.toggle('hidden', !enabled);
+        document.getElementById('tg-email-submit').textContent = enabled ? 'Create account' : 'Log in with email';
+        document.getElementById('tg-switch-prompt').textContent = enabled ? 'Already have an account?' : 'Don’t have an account?';
+        switchAuth.textContent = enabled ? 'Log in' : 'Sign Up';
+      }
+      switchAuth.addEventListener('click', () => setRegistration(!registering));
+      for (const input of [password, confirmation]) {
+        input.addEventListener('input', () => confirmation.setCustomValidity(''));
+      }
       const loading = document.getElementById('tg-loading');
       async function signIn(credentials = {}) {
         if (fields.disabled) return;
         fields.disabled = true;
-        password.value = '';
+        password.value = confirmation.value = '';
         message.textContent = '';
         login.classList.add('hidden');
         loading.classList.remove('hidden');
@@ -937,10 +973,12 @@
             body: JSON.stringify({ initData: state.initData, ...credentials }),
           });
           if (!auth.ok || !auth.data.token) {
+            if (registering && auth.status === 409) setRegistration(false);
             message.textContent = auth.data.error || 'Unable to log in. Please try again.';
             return;
           }
           state.token = auth.data.token;
+          if (registering) setRegistration(false);
           const boot = await apiFetch('/api/tg/bootstrap');
           if (!boot.ok || !boot.data.customer) {
             message.textContent = boot.data.error || 'Unable to load the menu. Please try again.';
@@ -1053,7 +1091,16 @@
       document.getElementById('tg-continue').addEventListener('click', () => signIn());
       document.getElementById('tg-login-form').addEventListener('submit', event => {
         event.preventDefault();
-        signIn({ email: document.getElementById('tg-email').value.trim(), password: password.value });
+        if (registering && password.value !== confirmation.value) {
+          confirmation.setCustomValidity('Passwords do not match.');
+          confirmation.reportValidity();
+          return;
+        }
+        signIn({
+          mode: registering ? 'register' : 'login',
+          email: document.getElementById('tg-email').value.trim(),
+          password: password.value,
+        });
       });
       document.getElementById('tg-sign-out').addEventListener('click', () => window.location.reload());
     })();

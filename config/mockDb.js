@@ -318,6 +318,9 @@ export function createMockPool() {
         return { rows: [user], rowCount: 1 };
       }
       const email = params[0];
+      if (upper.includes("ON CONFLICT (EMAIL)") && state.users.some(u => u.email.toLowerCase() === email.toLowerCase())) {
+        return { rows: [], rowCount: 0 };
+      }
       const password = params[1];
       const role = params[2] || "user";
       const newUser = { id: nextUserId++, email, password, role, created_at: new Date() };

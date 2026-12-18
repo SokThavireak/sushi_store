@@ -142,6 +142,38 @@ test("Mini App email login requires signed Telegram data and a customer password
   assert.equal(rejected.statusCode, 401);
 });
 
+test("Mini App sign-up creates only customers, rejects duplicates and supports later login", async () => {
+  const pool = createMockPool();
+  const env = { ...TEST_ENV, DEMO_MODE: "true" };
+  const nowSeconds = 1800000000;
+  const initData = buildSignedInitData({ user: { id: 778812 }, authDate: nowSeconds });
+  const email = "new@example.org";
+  const password = "test-password";
+  async function submit(overrides = {}) {
+    const res = createMockRes();
+    const body = { mode: "register", email, password, initData, role: "admin", ...overrides };
+    await authenticateTelegramSession({ pool, env, nowSeconds, headers: {}, body }, res);
+    return res;
+  }
+  assert.equal((await submit({ initData: "" })).statusCode, 401);
+  assert.equal((await submit({ email: "invalid" })).statusCode, 400);
+  assert.equal((await submit({ password: "short" })).statusCode, 400);
+  assert.equal((await submit({ email: "tg_123@telegram.murakami.local" })).statusCode, 400);
+  const created = await submit({ email: " NEW@example.org " });
+  assert.equal(created.body.customer.email, email);
+  assert.equal(created.body.customer.role, "user");
+  assert.equal(created.body.customer.password, undefined);
+  const req = { pool, env, nowSeconds, headers: { authorization: "Bearer " + created.body.token } };
+  await authenticateTelegramCustomer(req, createMockRes(), () => {});
+  assert.equal(req.tgUser.id, created.body.customer.id);
+  assert.equal((await submit({ password: "different" })).statusCode, 409);
+  const login = await submit({ mode: "login" });
+  assert.equal(login.body.customer.id, created.body.customer.id);
+  const users = (await pool.query("SELECT * FROM users WHERE email = $1", [email])).rows;
+  assert.equal(users.length, 1);
+  assert.notEqual(users[0].password, password);
+});
+
 function createTelegramFixtureDb() {
   let state = {
     nextUserId: 200,
@@ -1061,6 +1093,8 @@ test("SUSHI-TG-001: views/telegram/app.ejs renders cleanly and inline script par
   const rendered = ejs.render(tpl, { title: "Murakami Sushi · Telegram Ordering" });
   assert.ok(rendered.includes("telegram-web-app.js"));
   assert.ok(rendered.includes("Continue with Telegram"));
+  assert.ok(rendered.includes('id="tg-switch-auth"'));
+  assert.ok(rendered.includes('Sign Up'));
   assert.ok(rendered.includes('autocomplete="current-password"'));
   assert.ok(rendered.includes('autocomplete="username"'));
   assert.ok(rendered.includes('id="view-menu"'));

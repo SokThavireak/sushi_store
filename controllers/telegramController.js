@@ -310,9 +310,9 @@ export const authenticateTelegramSession = async (req, res) => {
       return res.status(401).json({ error: validation.error, code: validation.code });
     }
 
-    // Password login selects an existing customer for this session only.
-    // Never change the account's persistent Telegram association.
-    const byEmail = req.body?.email !== undefined || req.body?.password !== undefined;
+    // Email accounts remain separate from Telegram-only customer records.
+    const registering = req.body?.mode === "register";
+    const byEmail = registering || req.body?.email !== undefined || req.body?.password !== undefined;
     let resolved;
     if (byEmail) {
       const { email, password } = req.body;
@@ -323,11 +323,33 @@ export const authenticateTelegramSession = async (req, res) => {
       if (req.pool.isMock && env.DEMO_MODE !== "true") {
         return res.status(503).json({ error: "Customer login is temporarily unavailable." });
       }
-      const { rows: [account] } = await req.pool.query(
-        "SELECT id, email, role, password FROM users WHERE email = $1 LIMIT 1", [email.trim()]
-      );
-      if (account?.role !== "user" || !account.password || !(await bcrypt.compare(password, account.password))) {
-        return res.status(401).json({ error: "Check your customer email and password." });
+      const address = email.trim().toLowerCase();
+      let account;
+      if (registering) {
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address) || address.endsWith("@telegram.murakami.local")) {
+          return res.status(400).json({ error: "Enter a valid email address." });
+        }
+        if (password.length < 6 || Buffer.byteLength(password) > 72) {
+          return res.status(400).json({ error: "Use at least 6 characters and no more than 72 bytes for your password." });
+        }
+        const result = await req.pool.query(
+          `INSERT INTO users (email, password, role) VALUES ($1, $2, 'user')
+           ON CONFLICT (email) DO NOTHING RETURNING id, email, role`,
+          [address, await bcrypt.hash(password, 10)]
+        );
+        account = result.rows[0];
+        if (!account) {
+          return res.status(409).json({ error: "This email already has an account. Log in instead." });
+        }
+      } else {
+        const result = await req.pool.query(
+          `SELECT id, email, role, password FROM users WHERE email = $1 OR email = $2
+           ORDER BY (email = $1) DESC LIMIT 1`, [email.trim(), address]
+        );
+        account = result.rows[0];
+        if (account?.role !== "user" || !account.password || !(await bcrypt.compare(password, account.password))) {
+          return res.status(401).json({ error: "Check your customer email and password." });
+        }
       }
       resolved = { ok: true, customer: {
         id: account.id, email: account.email, role: "user",
