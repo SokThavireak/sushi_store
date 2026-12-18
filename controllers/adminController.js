@@ -8,8 +8,10 @@ import {
   STAFF_VISIBLE_ORDER_SQL,
   STAFF_VISIBLE_ORDER_UNALIASED_SQL,
   confirmPaidOrderByCashier,
+  fetchBranchChefTickets,
   fetchStaffOrdersAndReconciliation,
   updateStaffOrderStatusAtomically,
+  verifyStaffBranchAccessForOrder,
 } from "../services/paymentWorkflow.js";
 import {
   confirmAdminOrderApi,
@@ -123,15 +125,38 @@ app.get("/admin/reports", checkAuthenticated, checkRole(["manager", "admin", "st
 app.get("/admin/orders", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff", "cashier"]), async (req, res) => {
   try {
     const db = req.pool || pool;
-    const { orders, reconciliationOrders, locations } = await fetchStaffOrdersAndReconciliation(db, req.query, req.user);
+    const { orders, reconciliationOrders, locations, branchScopeName } = await fetchStaffOrdersAndReconciliation(db, req.query, req.user);
     res.render("admin/orders/orders", {
-      title: "Order Management",
+      title: "Branch Order Queue",
       orders,
       reconciliationOrders,
       query: req.query,
       locations,
+      branchScopeName,
     });
   } catch (err) { res.status(500).send("Server Error"); }
+});
+
+app.get("/admin/kitchen", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff", "cashier"]), async (req, res) => {
+  try {
+    const db = req.pool || pool;
+    const { tickets, locations, branchScopeName } = await fetchBranchChefTickets(db, req.query, req.user);
+    res.render("admin/orders/chef_queue", {
+      title: "Chef Ticket Queue",
+      tickets,
+      locations,
+      query: req.query,
+      branchScopeName,
+    });
+  } catch (err) { res.status(500).send("Server Error"); }
+});
+
+app.get("/api/admin/kitchen", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff", "cashier"]), async (req, res) => {
+  try {
+    const db = req.pool || pool;
+    const { tickets, locations, branchScopeName } = await fetchBranchChefTickets(db, req.query, req.user);
+    res.json({ tickets, locations, branchScopeName });
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 app.post("/admin/orders/:id/confirm", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff", "cashier"]), async (req, res) => {
@@ -161,6 +186,7 @@ app.patch("/admin/orders/:id/status", checkAuthenticated, checkRole(["manager", 
     const result = await updateStaffOrderStatusAtomically({
       pool: db,
       orderId: req.params.id,
+      actor: req.user,
       nextStatus: req.body.status,
       expectedStatus: req.body.expected_status,
       expectedPaymentStatus: req.body.expected_payment_status,
@@ -189,6 +215,7 @@ app.post("/admin/orders/handle-request/:id", checkAuthenticated, checkRole(["adm
     const result = await updateStaffOrderStatusAtomically({
       pool: db,
       orderId: req.params.id,
+      actor: req.user,
       nextStatus: newStatus,
       expectedStatus,
       expectedPaymentStatus: req.body.expected_payment_status,
@@ -225,6 +252,8 @@ app.get("/admin/orders/edit/:id", checkAuthenticated, checkRole(["manager", "adm
   try {
     const orderRes = await pool.query(`SELECT o.*, u.email FROM orders o LEFT JOIN users u ON o.user_id = u.id WHERE o.id = $1`, [req.params.id]);
     if (orderRes.rows.length === 0) return res.redirect("/admin/orders");
+    const branchCheck = await verifyStaffBranchAccessForOrder(pool, req.user, orderRes.rows[0]);
+    if (!branchCheck.allowed) return res.status(branchCheck.statusCode).send(branchCheck.error);
     const itemsRes = await pool.query("SELECT * FROM order_items WHERE order_id = $1", [req.params.id]);
     const locRes = await pool.query("SELECT * FROM locations");
     res.render("admin/orders/edit_order", { title: "Edit Order", order: orderRes.rows[0], items: itemsRes.rows, locations: locRes.rows });
@@ -236,6 +265,8 @@ app.get("/admin/order/edit/:id", checkAuthenticated, checkRole(["manager", "admi
     try {
         const orderRes = await pool.query(`SELECT o.*, u.email FROM orders o LEFT JOIN users u ON o.user_id = u.id WHERE o.id = $1`, [req.params.id]);
         if (orderRes.rows.length === 0) return res.redirect("/admin/orders");
+        const branchCheck = await verifyStaffBranchAccessForOrder(pool, req.user, orderRes.rows[0]);
+        if (!branchCheck.allowed) return res.status(branchCheck.statusCode).send(branchCheck.error);
         const itemsRes = await pool.query("SELECT * FROM order_items WHERE order_id = $1", [req.params.id]);
         const locRes = await pool.query("SELECT * FROM locations");
         res.render("admin/orders/edit_order", { title: "Edit Order", order: orderRes.rows[0], items: itemsRes.rows, locations: locRes.rows });
@@ -248,6 +279,7 @@ app.put("/admin/order/update/:id", checkAuthenticated, checkRole(["manager", "ad
         const result = await updateStaffOrderStatusAtomically({
           pool: db,
           orderId: req.params.id,
+          actor: req.user,
           nextStatus: req.body.status,
           nextPaymentMethod: req.body.payment_method,
           pickupLocation: req.body.pickup_location,
@@ -299,6 +331,7 @@ app.put("/admin/orders/update/:id", checkAuthenticated, checkRole(["manager", "a
     const result = await updateStaffOrderStatusAtomically({
       pool: db,
       orderId: req.params.id,
+      actor: req.user,
       nextStatus: req.body.status,
       nextPaymentMethod: req.body.payment_method,
       pickupLocation: req.body.pickup_location,
@@ -720,6 +753,8 @@ app.get("/api/admin/orders/edit/:id", checkAuthenticated, checkRole(["manager", 
   try {
     const orderRes = await pool.query(`SELECT o.*, u.email FROM orders o LEFT JOIN users u ON o.user_id = u.id WHERE o.id = $1`, [req.params.id]);
     if (orderRes.rows.length === 0) return res.status(404).json({ error: "Order not found" });
+    const branchCheck = await verifyStaffBranchAccessForOrder(pool, req.user, orderRes.rows[0]);
+    if (!branchCheck.allowed) return res.status(branchCheck.statusCode).json({ error: branchCheck.error, code: branchCheck.code });
     const itemsRes = await pool.query("SELECT oi.*, p.name as product_name, p.image_url FROM order_items oi LEFT JOIN products p ON oi.product_id = p.id WHERE oi.order_id = $1", [req.params.id]);
     const locRes = await pool.query("SELECT * FROM locations");
     res.json({ order: orderRes.rows[0], items: itemsRes.rows, locations: locRes.rows });

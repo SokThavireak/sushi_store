@@ -1,0 +1,104 @@
+<div class="mb-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
+  <div>
+    <div class="flex items-center gap-2.5">
+      <h1 class="text-2xl font-bold text-gray-800 dark:text-white flex items-center gap-2">
+        <i class="fa-solid fa-fire-burner text-orange-500"></i>
+        Chef Ticket Queue
+      </h1>
+      <span class="text-xs font-bold bg-indigo-100 dark:bg-indigo-900/40 text-indigo-700 dark:text-indigo-300 px-2.5 py-1 rounded-full">
+        <i class="fa-solid fa-store mr-1"></i>
+        <%= (typeof branchScopeName !== 'undefined' && branchScopeName) ? branchScopeName : 'All Branches' %>
+      </span>
+    </div>
+    <p class="text-xs text-gray-500 dark:text-gray-400 mt-1">
+      Kitchen preparation tickets only. Prices and payment details are intentionally omitted.
+    </p>
+  </div>
+
+  <div class="flex items-center gap-3">
+    <% if (typeof user !== 'undefined' && (user.role === 'admin' || user.role === 'manager')) { %>
+      <form method="GET" action="/admin/kitchen" class="flex items-center gap-2">
+        <select name="location" onchange="this.form.submit()" class="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 rounded-lg px-3 py-1.5 text-xs font-bold">
+          <option value="">All Branches</option>
+          <% (locations || []).forEach(loc => { %>
+            <option value="<%= loc.name %>" <%= (typeof branchScopeName !== 'undefined' && branchScopeName === loc.name) ? 'selected' : '' %>>
+              <%= loc.name %>
+            </option>
+          <% }) %>
+        </select>
+      </form>
+    <% } %>
+
+    <a href="/admin/orders" class="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-bold transition shadow-sm flex items-center gap-1.5">
+      <i class="fa-solid fa-cash-register"></i> Cashier Queue
+    </a>
+  </div>
+</div>
+
+<% if (tickets && tickets.length > 0) { %>
+  <div id="chef-ticket-grid" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
+    <% tickets.forEach(ticket => { %>
+      <article data-chef-ticket="<%= ticket.ticketNumber %>" data-order-id="<%= ticket.orderId %>" class="bg-white dark:bg-gray-900/95 rounded-2xl border border-gray-200 dark:border-gray-700 shadow-sm overflow-hidden flex flex-col">
+        <div class="px-5 py-3.5 bg-gray-50 dark:bg-gray-800/80 border-b border-gray-100 dark:border-gray-700 flex items-center justify-between gap-2">
+          <div>
+            <div class="flex items-center gap-2">
+              <span class="font-mono text-sm font-bold text-orange-600 dark:text-orange-400"><%= ticket.ticketNumber %></span>
+              <span class="text-xs font-mono text-gray-500 dark:text-gray-400">Order #<%= ticket.orderId %></span>
+            </div>
+            <div class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+              <%= ticket.branch %>
+            </div>
+          </div>
+
+          <div class="text-right">
+            <span class="inline-block px-2.5 py-1 rounded-lg text-xs font-bold bg-indigo-100 dark:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300">
+              <% if (ticket.orderChannel === 'online') { %>
+                <%= ticket.fulfillmentType === 'delivery' ? 'Online · Delivery' : 'Online · Pickup' %>
+              <% } else { %>
+                Table <%= ticket.tableNumber %>
+              <% } %>
+            </span>
+            <div class="text-[11px] font-semibold text-amber-700 dark:text-amber-300 mt-1">
+              <i class="fa-regular fa-clock mr-0.5"></i> <%= ticket.elapsedDisplay || '—' %>
+            </div>
+          </div>
+        </div>
+
+        <div class="p-5 flex-1">
+          <ul class="space-y-2.5">
+            <% (ticket.items || []).forEach(item => { %>
+              <li class="flex items-center justify-between text-sm border-b border-dashed border-gray-100 dark:border-gray-800 pb-2 last:border-b-0 last:pb-0">
+                <span class="font-semibold text-gray-800 dark:text-gray-100"><%= item.name %></span>
+                <span class="font-mono font-bold text-base text-orange-600 dark:text-orange-400 bg-orange-50 dark:bg-orange-900/30 px-2.5 py-0.5 rounded-md">
+                  x<%= item.quantity %>
+                </span>
+              </li>
+            <% }) %>
+          </ul>
+
+          <% if (ticket.preparationNotes) { %>
+            <div class="mt-4 p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 text-xs text-amber-900 dark:text-amber-200">
+              <span class="font-bold uppercase tracking-wider block text-[10px] mb-0.5">Preparation Notes</span>
+              <%= ticket.preparationNotes %>
+            </div>
+          <% } %>
+        </div>
+
+        <div class="px-5 py-3 bg-gray-50/70 dark:bg-gray-800/50 border-t border-gray-100 dark:border-gray-800 flex items-center justify-between text-xs">
+          <span class="font-bold px-2.5 py-1 rounded-full <%= ticket.orderStatus === 'Preparing' ? 'bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300' : 'bg-teal-100 dark:bg-teal-900/40 text-teal-700 dark:text-teal-300' %>">
+            <%= ticket.orderStatus %>
+          </span>
+          <span class="text-gray-400 font-mono text-[11px]">
+            <%= ticket.issuedAt ? new Date(ticket.issuedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '' %>
+          </span>
+        </div>
+      </article>
+    <% }) %>
+  </div>
+<% } else { %>
+  <div class="bg-white dark:bg-gray-900/95 rounded-2xl border border-dashed border-gray-200 dark:border-gray-700 p-10 text-center">
+    <i class="fa-solid fa-fire-burner text-3xl text-gray-300 dark:text-gray-600 mb-3"></i>
+    <p class="text-sm font-semibold text-gray-600 dark:text-gray-300">No active chef tickets for this branch.</p>
+    <p class="text-xs text-gray-400 dark:text-gray-500 mt-1">Tickets appear immediately for dine-in tables and after cashier acceptance for paid online orders.</p>
+  </div>
+<% } %>

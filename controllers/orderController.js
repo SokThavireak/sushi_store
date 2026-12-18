@@ -102,9 +102,16 @@ export const verifyDineInKhqrApi = async (req, res) => {
 // GET /api/admin/orders/:id/chef-ticket
 export const getOrderChefTicketApi = async (req, res) => {
   try {
-    const result = await getChefTicketForOrder({ pool: req.pool, orderId: req.params.id });
+    const result = await getChefTicketForOrder({
+      pool: req.pool,
+      orderId: req.params.id,
+      actor: req.user,
+    });
     if (!result.ok) {
-      return res.status(result.statusCode).json({ error: result.error });
+      return res.status(result.statusCode).json({
+        error: result.error,
+        ...(result.code ? { code: result.code } : {}),
+      });
     }
     return res.status(200).json({ success: true, chefTicket: result.chefTicket });
   } catch (err) {
@@ -115,9 +122,16 @@ export const getOrderChefTicketApi = async (req, res) => {
 // GET /api/admin/orders/:id/receipt
 export const getOrderReceiptApi = async (req, res) => {
   try {
-    const result = await getCustomerReceiptForOrder({ pool: req.pool, orderId: req.params.id });
+    const result = await getCustomerReceiptForOrder({
+      pool: req.pool,
+      orderId: req.params.id,
+      actor: req.user,
+    });
     if (!result.ok) {
-      return res.status(result.statusCode).json({ error: result.error });
+      return res.status(result.statusCode).json({
+        error: result.error,
+        ...(result.code ? { code: result.code } : {}),
+      });
     }
     return res.status(200).json({ success: true, receipt: result.receipt });
   } catch (err) {
@@ -132,6 +146,7 @@ export const updateAdminOrderStatusApi = async (req, res) => {
     const result = await updateStaffOrderStatusAtomically({
       pool: db,
       orderId: req.params.id,
+      actor: req.user,
       nextStatus: req.body.status,
       expectedStatus: req.body.expected_status,
       expectedPaymentStatus: req.body.expected_payment_status,
@@ -178,6 +193,7 @@ export const handleAdminOrderRequestApi = async (req, res) => {
     const result = await updateStaffOrderStatusAtomically({
       pool: db,
       orderId: req.params.id,
+      actor: req.user,
       nextStatus: newStatus,
       expectedStatus,
       expectedPaymentStatus: req.body.expected_payment_status,
@@ -214,6 +230,7 @@ export const updateAdminOrderDetailsApi = async (req, res) => {
     const result = await updateStaffOrderStatusAtomically({
       pool: db,
       orderId: req.params.id,
+      actor: req.user,
       nextStatus: req.body.status,
       nextPaymentMethod: req.body.payment_method,
       pickupLocation: req.body.pickup_location,
@@ -269,6 +286,7 @@ export const confirmAdminOrderApi = async (req, res) => {
       alreadyConfirmed: result.alreadyConfirmed,
       newlyConfirmed: result.newlyConfirmed,
       order: result.order,
+      chefTicket: result.chefTicket || null,
       confirmationNotification: result.confirmationNotification || null,
     });
   } catch (err) {

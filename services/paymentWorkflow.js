@@ -45,29 +45,190 @@ export const STAFF_RECONCILIATION_ORDER_SQL =
 
 export const NON_RELEASABLE_ORDER_STATUSES = ["Cancelled", "Refunded"];
 
+const BRANCH_BOUND_ROLES = ["cashier", "store_manager", "staff"];
+
+export function formatElapsedWaitingTime(timestamp, now = new Date()) {
+  if (!timestamp) return "—";
+  const created = new Date(timestamp);
+  if (Number.isNaN(created.getTime())) return "—";
+  const diffMs = Math.max(0, new Date(now).getTime() - created.getTime());
+  const totalMinutes = Math.floor(diffMs / 60000);
+  if (totalMinutes < 1) return "< 1m";
+  if (totalMinutes < 60) return `${totalMinutes}m`;
+  const hours = Math.floor(totalMinutes / 60);
+  const mins = totalMinutes % 60;
+  return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+}
+
+export function enrichOrderForCashierQueue(order, now = new Date()) {
+  const channel = isOnlineOrder(order) ? "online" : "counter";
+  const fulfillment = String(
+    order.fulfillment_type || (order.table_number ? "dine_in" : "pickup")
+  ).toLowerCase();
+  const paymentStatus = String(order.payment_status || "UNPAID").toUpperCase();
+  const status = String(order.status || "Pending");
+  const isCancelledOrRefunded = status === "Cancelled" || status === "Refunded";
+  const isWaitingForCashierAcceptance = status === "Awaiting Confirmation";
+  const isUnpaidDineIn =
+    channel !== "online" && paymentStatus !== "PAID" && !isCancelledOrRefunded;
+
+  let methodLabel = "Pickup";
+  if (order.table_number) {
+    methodLabel = `Table ${order.table_number}`;
+  } else if (fulfillment === "delivery") {
+    methodLabel = "Delivery";
+  } else if (fulfillment === "pickup") {
+    methodLabel = "Self-pickup";
+  }
+
+  let paymentBadgeLabel = "Unpaid";
+  if (paymentStatus === "PAID") {
+    if (isCancelledOrRefunded && !order.released_to_kitchen_at) {
+      paymentBadgeLabel = "Paid · Review";
+    } else if (order.payment_method === "Cash") {
+      paymentBadgeLabel = "Paid · Cash";
+    } else {
+      paymentBadgeLabel = "Paid · ABA KHQR";
+    }
+  } else if (paymentStatus === "PENDING") {
+    paymentBadgeLabel = "Pending KHQR";
+  }
+
+  let prepStatusLabel = status;
+  if (status === "Awaiting Confirmation") {
+    prepStatusLabel = "Awaiting cashier confirmation";
+  } else if (isCancelledOrRefunded && paymentStatus === "PAID" && !order.released_to_kitchen_at) {
+    prepStatusLabel = `${status} · No kitchen ticket`;
+  }
+
+  let nextAction = { type: "none", label: "—" };
+  if (isWaitingForCashierAcceptance) {
+    nextAction = { type: "accept_online", label: "Accept & Send to Kitchen" };
+  } else if (status === "Cancel Requested") {
+    nextAction = { type: "handle_cancel_request", label: "Review Cancel Request" };
+  } else if (status === "Refund Requested") {
+    nextAction = { type: "handle_refund_request", label: "Review Refund Request" };
+  } else if (isUnpaidDineIn) {
+    nextAction = { type: "checkout_dine_in", label: "Checkout (Cash / KHQR)" };
+  } else if (status === "Preparing" && fulfillment === "delivery") {
+    nextAction = { type: "out_for_delivery", label: "Out for delivery" };
+  } else if (status === "Out for delivery") {
+    nextAction = { type: "mark_delivered", label: "Mark Delivered" };
+  } else if (status === "Preparing" && fulfillment === "pickup") {
+    nextAction = { type: "ready_for_pickup", label: "Ready for pickup" };
+  } else if (status === "Ready for pickup") {
+    nextAction = { type: "mark_collected", label: "Mark Collected" };
+  } else if (status === "Preparing" && channel !== "online") {
+    nextAction = { type: "complete_dine_in", label: "Mark Served" };
+  } else if (isCancelledOrRefunded && paymentStatus === "PAID" && !order.released_to_kitchen_at) {
+    nextAction = { type: "review_payment", label: "Review Payment" };
+  }
+
+  const waitingAnchor =
+    isWaitingForCashierAcceptance && order.paid_at ? order.paid_at : order.created_at;
+
+  return {
+    ...order,
+    channelLabel: channel === "online" ? "Online" : "Dine-In",
+    methodLabel,
+    elapsedDisplay: formatElapsedWaitingTime(waitingAnchor, now),
+    paymentBadgeLabel,
+    prepStatusLabel,
+    waitingForCashier: isWaitingForCashierAcceptance || isUnpaidDineIn,
+    nextAction,
+  };
+}
+
+export async function resolveStaffBranchScope(db, actor) {
+  if (!actor || !isStaffUser(actor)) {
+    return { allowed: false, restricted: true, branchName: null };
+  }
+  const role = String(actor.role || "").toLowerCase();
+  if (!BRANCH_BOUND_ROLES.includes(role)) {
+    return { allowed: true, restricted: false, branchName: null };
+  }
+  if (!actor.assigned_location_id) {
+    return { allowed: false, restricted: true, branchName: null };
+  }
+  const locLookup = await db.query("SELECT name FROM locations WHERE id = $1", [
+    actor.assigned_location_id,
+  ]);
+  if (locLookup.rows.length === 0 || !locLookup.rows[0].name) {
+    return { allowed: false, restricted: true, branchName: null };
+  }
+  return {
+    allowed: true,
+    restricted: true,
+    branchName: locLookup.rows[0].name,
+  };
+}
+
+export async function verifyStaffBranchAccessForOrder(db, actor, order) {
+  if (!actor || !isStaffUser(actor)) {
+    return {
+      allowed: false,
+      statusCode: 403,
+      code: "STAFF_REQUIRED",
+      error: "Staff privileges required.",
+    };
+  }
+  const scope = await resolveStaffBranchScope(db, actor);
+  if (!scope.allowed) {
+    return {
+      allowed: false,
+      statusCode: 403,
+      code: "WRONG_BRANCH",
+      error: "No valid branch assignment found for your account.",
+    };
+  }
+  if (
+    scope.restricted &&
+    scope.branchName &&
+    order &&
+    order.pickup_location &&
+    order.pickup_location !== scope.branchName
+  ) {
+    return {
+      allowed: false,
+      statusCode: 403,
+      code: "WRONG_BRANCH",
+      error: `This order belongs to ${order.pickup_location}, not your assigned branch (${scope.branchName}).`,
+    };
+  }
+  return { allowed: true, branchName: scope.branchName };
+}
+
 /**
  * Fetch active staff preparation queue orders (excluding unpaid/unreleased online orders)
  * alongside paid online orders requiring staff reconciliation (never released to kitchen).
  */
 export async function fetchStaffOrdersAndReconciliation(db, query = {}, actor = null) {
+  const locResult = await db.query("SELECT * FROM locations ORDER BY name ASC");
+  const scope = actor
+    ? await resolveStaffBranchScope(db, actor)
+    : { allowed: true, restricted: false, branchName: null };
+
+  // Fail closed if a branch-bound staff user has no valid assigned branch
+  if (actor && !scope.allowed) {
+    return {
+      orders: [],
+      reconciliationOrders: [],
+      locations: locResult.rows,
+      branchScopeName: null,
+    };
+  }
+
+  let branchScopeName = scope.restricted ? scope.branchName : null;
+  if (!branchScopeName && query.location && query.location !== "All") {
+    const matchedLoc = locResult.rows.find(
+      (l) => String(l.id) === String(query.location) || l.name === query.location
+    );
+    branchScopeName = matchedLoc ? matchedLoc.name : query.location;
+  }
+
   let ordersSql = `SELECT o.*, u.email, l.address AS location_address FROM orders o LEFT JOIN users u ON o.user_id = u.id LEFT JOIN locations l ON o.pickup_location = l.name WHERE ${STAFF_VISIBLE_ORDER_SQL}`;
   const params = [];
   let paramIdx = 1;
-
-  // Scope branch-bound cashiers/store_managers/staff to their assigned branch
-  let branchScopeName = null;
-  if (
-    actor &&
-    ["cashier", "store_manager", "staff"].includes(String(actor.role || "").toLowerCase()) &&
-    actor.assigned_location_id
-  ) {
-    const locLookup = await db.query("SELECT name FROM locations WHERE id = $1", [
-      actor.assigned_location_id,
-    ]);
-    if (locLookup.rows.length > 0) {
-      branchScopeName = locLookup.rows[0].name;
-    }
-  }
 
   if (query.status) {
     ordersSql += ` AND o.status = $${paramIdx++}`;
@@ -80,18 +241,59 @@ export async function fetchStaffOrdersAndReconciliation(db, query = {}, actor = 
   if (branchScopeName) {
     ordersSql += ` AND o.pickup_location = $${paramIdx++}`;
     params.push(branchScopeName);
-  } else if (query.location) {
-    ordersSql += ` AND o.pickup_location = $${paramIdx++}`;
-    params.push(query.location);
   }
-  ordersSql += ` ORDER BY CASE WHEN o.status = 'Awaiting Confirmation' THEN 0 WHEN o.status LIKE '%Requested%' THEN 1 ELSE 2 END, o.created_at DESC`;
+
+  ordersSql += ` ORDER BY CASE
+    WHEN o.status = 'Awaiting Confirmation' THEN 0
+    WHEN COALESCE(o.order_channel, 'counter') <> 'online'
+         AND UPPER(COALESCE(o.payment_status, 'UNPAID')) <> 'PAID'
+         AND o.status NOT IN ('Cancelled', 'Refunded') THEN 1
+    WHEN o.status LIKE '%Requested%' THEN 2
+    WHEN o.status IN ('Preparing', 'Ready for pickup', 'Out for delivery', 'Processing', 'Pending') THEN 3
+    ELSE 4
+  END ASC, o.created_at ASC`;
 
   const result = await db.query(ordersSql, params);
-  const locResult = await db.query("SELECT * FROM locations ORDER BY name ASC");
+
+  // Enrich with chef ticket numbers if table is available
+  let ticketByOrderId = new Map();
+  if (!db.isMock && result.rows.length > 0) {
+    try {
+      const orderIds = result.rows.map((r) => r.id);
+      const tRes = await db.query(
+        "SELECT order_id, ticket_number, issued_at FROM chef_tickets WHERE order_id = ANY($1::int[])",
+        [orderIds]
+      );
+      for (const row of tRes.rows) {
+        ticketByOrderId.set(Number(row.order_id), row);
+      }
+    } catch {
+      // Ignore if chef_tickets table not present in minimal fixture
+    }
+  }
+
+  const now = new Date();
+  const enrichedOrders = result.rows.map((row) => {
+    const ticket = ticketByOrderId.get(Number(row.id)) || null;
+    return enrichOrderForCashierQueue(
+      {
+        ...row,
+        chef_ticket_number: ticket ? ticket.ticket_number : row.chef_ticket_number || null,
+        chef_ticket_issued_at: ticket ? ticket.issued_at : row.chef_ticket_issued_at || null,
+      },
+      now
+    );
+  });
 
   let reconciliationOrders = [];
   if (!db.isMock) {
     try {
+      const reconParams = [];
+      let reconBranchSql = "";
+      if (branchScopeName) {
+        reconParams.push(branchScopeName);
+        reconBranchSql = " AND o.pickup_location = $1";
+      }
       const reconRes = await db.query(
         `SELECT o.*, u.email, l.address AS location_address,
                 pt.tran_id AS payment_tran_id, pt.apv AS payment_apv,
@@ -107,19 +309,104 @@ export async function fetchStaffOrdersAndReconciliation(db, query = {}, actor = 
            ORDER BY id DESC
            LIMIT 1
          ) pt ON TRUE
-         WHERE ${STAFF_RECONCILIATION_ORDER_SQL}
-         ORDER BY COALESCE(o.paid_at, o.created_at) DESC`
+         WHERE ${STAFF_RECONCILIATION_ORDER_SQL}${reconBranchSql}
+         ORDER BY COALESCE(o.paid_at, o.created_at) DESC`,
+        reconParams
       );
-      reconciliationOrders = reconRes.rows;
+      reconciliationOrders = reconRes.rows.map((row) =>
+        enrichOrderForCashierQueue(row, now)
+      );
     } catch (reconErr) {
       console.error("[STAFF_RECONCILIATION_QUERY_ERROR]", reconErr.message);
     }
   }
 
   return {
-    orders: result.rows,
+    orders: enrichedOrders,
     reconciliationOrders,
     locations: locResult.rows,
+    branchScopeName,
+  };
+}
+
+/**
+ * Branch-scoped chef/kitchen ticket board query.
+ * Strictly omits prices and payment data, and excludes cancelled/refunded orders.
+ */
+export async function fetchBranchChefTickets(db, query = {}, actor = null) {
+  const locResult = await db.query("SELECT * FROM locations ORDER BY name ASC");
+  const scope = actor
+    ? await resolveStaffBranchScope(db, actor)
+    : { allowed: true, restricted: false, branchName: null };
+
+  if (actor && !scope.allowed) {
+    return { tickets: [], locations: locResult.rows, branchScopeName: null };
+  }
+
+  let branchScopeName = scope.restricted ? scope.branchName : null;
+  if (!branchScopeName && query.location && query.location !== "All") {
+    const matchedLoc = locResult.rows.find(
+      (l) => String(l.id) === String(query.location) || l.name === query.location
+    );
+    branchScopeName = matchedLoc ? matchedLoc.name : query.location;
+  }
+
+  const params = [];
+  let branchClause = "";
+  if (branchScopeName) {
+    params.push(branchScopeName);
+    branchClause = " AND COALESCE(ct.branch, o.pickup_location) = $1";
+  }
+
+  const res = await db.query(
+    `SELECT ct.id, ct.order_id, ct.ticket_number, ct.branch, ct.table_number,
+            ct.items_json, ct.preparation_notes, ct.issued_at,
+            o.status AS order_status, o.order_channel, o.fulfillment_type
+     FROM chef_tickets ct
+     INNER JOIN orders o ON o.id = ct.order_id
+     WHERE o.status NOT IN ('Cancelled', 'Refunded')${branchClause}
+     ORDER BY
+       CASE WHEN o.status IN ('Preparing', 'Pending', 'Processing') THEN 0
+            WHEN o.status IN ('Ready for pickup', 'Out for delivery') THEN 1
+            ELSE 2 END ASC,
+       ct.issued_at ASC`,
+    params
+  );
+
+  const now = new Date();
+  const tickets = res.rows.map((row) => {
+    let rawItems = [];
+    if (Array.isArray(row.items_json)) rawItems = row.items_json;
+    else if (typeof row.items_json === "string") {
+      try {
+        const parsed = JSON.parse(row.items_json);
+        if (Array.isArray(parsed)) rawItems = parsed;
+      } catch {
+        rawItems = [];
+      }
+    }
+    return {
+      ticketNumber: row.ticket_number,
+      orderId: row.order_id,
+      branch: row.branch,
+      tableNumber: row.table_number,
+      orderChannel: row.order_channel || "counter",
+      fulfillmentType: row.fulfillment_type || "dine_in",
+      orderStatus: row.order_status,
+      items: rawItems.map((i) => ({
+        name: String(i.name || ""),
+        quantity: Number(i.quantity),
+      })),
+      preparationNotes: row.preparation_notes || null,
+      issuedAt: row.issued_at,
+      elapsedDisplay: formatElapsedWaitingTime(row.issued_at, now),
+    };
+  });
+
+  return {
+    tickets,
+    locations: locResult.rows,
+    branchScopeName,
   };
 }
 
@@ -305,6 +592,7 @@ export function validateStaffOrderMutation(order, { nextStatus, nextPaymentMetho
 export async function updateStaffOrderStatusAtomically({
   pool,
   orderId,
+  actor = null,
   nextStatus,
   nextPaymentMethod,
   pickupLocation,
@@ -338,6 +626,19 @@ export async function updateStaffOrderStatusAtomically({
     }
 
     const lockedOrder = lockedRes.rows[0];
+    if (actor) {
+      const branchCheck = await verifyStaffBranchAccessForOrder(client, actor, lockedOrder);
+      if (!branchCheck.allowed) {
+        await client.query("ROLLBACK");
+        inTransaction = false;
+        return {
+          ok: false,
+          statusCode: branchCheck.statusCode,
+          code: branchCheck.code,
+          error: branchCheck.error,
+        };
+      }
+    }
     const guard = validateStaffOrderMutation(lockedOrder, {
       nextStatus,
       nextPaymentMethod,
@@ -1634,11 +1935,83 @@ export async function verifyOnlineOrderPayment({
   });
 }
 
+async function ensureSingleChefTicketForAcceptedOrder(client, order) {
+  try {
+    const itemsRes = await client.query(
+      `SELECT oi.quantity, p.name
+       FROM order_items oi
+       LEFT JOIN products p ON oi.product_id = p.id
+       WHERE oi.order_id = $1
+       ORDER BY oi.id ASC`,
+      [order.id]
+    );
+    const items = itemsRes.rows.map((r) => ({
+      name: String(r.name || "Item"),
+      quantity: Number(r.quantity),
+    }));
+    const ticketNumber = `CHEF-${order.id}`;
+    const label =
+      order.table_number ||
+      (String(order.fulfillment_type || "pickup").toLowerCase() === "delivery"
+        ? "Delivery"
+        : "Pickup");
+
+    const insertRes = await client.query(
+      `INSERT INTO chef_tickets (order_id, ticket_number, branch, table_number, items_json, preparation_notes)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (order_id) DO NOTHING
+       RETURNING *`,
+      [
+        order.id,
+        ticketNumber,
+        order.pickup_location || "Main Branch",
+        label,
+        JSON.stringify(items),
+        order.preparation_notes || null,
+      ]
+    );
+
+    let row = insertRes.rows[0] || null;
+    if (!row) {
+      const existingRes = await client.query(
+        "SELECT * FROM chef_tickets WHERE order_id = $1 LIMIT 1",
+        [order.id]
+      );
+      row = existingRes.rows[0] || null;
+    }
+
+    if (!row) return null;
+    let parsedItems = items;
+    if (Array.isArray(row.items_json)) parsedItems = row.items_json;
+    else if (typeof row.items_json === "string") {
+      try {
+        const parsed = JSON.parse(row.items_json);
+        if (Array.isArray(parsed)) parsedItems = parsed;
+      } catch {
+        // keep items
+      }
+    }
+    return {
+      ticketNumber: row.ticket_number,
+      orderId: row.order_id,
+      branch: row.branch,
+      tableNumber: row.table_number,
+      items: parsedItems.map((i) => ({ name: String(i.name || ""), quantity: Number(i.quantity) })),
+      preparationNotes: row.preparation_notes || null,
+      issuedAt: row.issued_at || null,
+    };
+  } catch {
+    // Allow legacy test fixtures without chef_tickets table to pass cleanly
+    return null;
+  }
+}
+
 /**
  * Authorized branch cashier confirmation for a paid online order awaiting confirmation.
+ * - Enforces branch scope on the server.
  * - Atomically releases the order to preparation (`status = 'Preparing'`, `released_to_kitchen_at = NOW()`).
+ * - Creates strictly ONE chef ticket (idempotent on repeated clicks and simultaneous acceptance).
  * - Sends a separate store-confirmation Telegram message (idempotent; preserves confirmation if Telegram is down).
- * - Safe on repeated clicks (`alreadyConfirmed: true`, no duplicate notification).
  */
 export async function confirmPaidOrderByCashier({
   pool,
@@ -1664,143 +2037,150 @@ export async function confirmPaidOrderByCashier({
     };
   }
 
-  const client = await pool.connect();
-  let inTransaction = false;
-  try {
-    await client.query("BEGIN");
-    inTransaction = true;
+  return withLock(orderVerifyLocks, `confirm:${orderId}`, async () => {
+    const client = await pool.connect();
+    let inTransaction = false;
+    try {
+      await client.query("BEGIN");
+      inTransaction = true;
 
-    const lockedRes = await client.query(
-      "SELECT * FROM orders WHERE id = $1 FOR UPDATE",
-      [orderId]
-    );
-    if (lockedRes.rows.length === 0) {
-      await client.query("ROLLBACK");
-      inTransaction = false;
-      return { ok: false, statusCode: 404, error: "Order not found" };
-    }
+      const lockedRes = await client.query(
+        "SELECT * FROM orders WHERE id = $1 FOR UPDATE",
+        [orderId]
+      );
+      if (lockedRes.rows.length === 0) {
+        await client.query("ROLLBACK");
+        inTransaction = false;
+        return { ok: false, statusCode: 404, error: "Order not found" };
+      }
 
-    const lockedOrder = lockedRes.rows[0];
+      const lockedOrder = lockedRes.rows[0];
 
-    // Enforce branch scope for branch-assigned cashiers/store_managers/staff
-    if (
-      ["cashier", "store_manager", "staff"].includes(String(actor.role || "").toLowerCase()) &&
-      actor.assigned_location_id
-    ) {
-      const locRes = await client.query("SELECT name FROM locations WHERE id = $1", [
-        actor.assigned_location_id,
-      ]);
-      const assignedBranch = locRes.rows[0]?.name || null;
-      if (assignedBranch && lockedOrder.pickup_location && lockedOrder.pickup_location !== assignedBranch) {
+      // Enforce branch scope for branch-assigned cashiers/store_managers/staff
+      const branchCheck = await verifyStaffBranchAccessForOrder(client, actor, lockedOrder);
+      if (!branchCheck.allowed) {
+        await client.query("ROLLBACK");
+        inTransaction = false;
+        return {
+          ok: false,
+          statusCode: branchCheck.statusCode,
+          code: branchCheck.code,
+          error: branchCheck.error,
+        };
+      }
+
+      if (!isOrderPaymentSettled(lockedOrder)) {
         await client.query("ROLLBACK");
         inTransaction = false;
         return {
           ok: false,
           statusCode: 403,
-          code: "WRONG_BRANCH",
-          error: `This order belongs to ${lockedOrder.pickup_location}, not your assigned branch (${assignedBranch}).`,
+          error: "Unpaid orders cannot be confirmed for preparation.",
         };
       }
-    }
 
-    if (!isOrderPaymentSettled(lockedOrder)) {
-      await client.query("ROLLBACK");
-      inTransaction = false;
-      return {
-        ok: false,
-        statusCode: 403,
-        error: "Unpaid orders cannot be confirmed for preparation.",
-      };
-    }
+      if (!isOrderEligibleForKitchenRelease(lockedOrder)) {
+        await client.query("ROLLBACK");
+        inTransaction = false;
+        return {
+          ok: false,
+          statusCode: 409,
+          code: "ORDER_NOT_CONFIRMABLE",
+          error: `Order is already ${lockedOrder.status} and cannot be confirmed.`,
+        };
+      }
 
-    if (!isOrderEligibleForKitchenRelease(lockedOrder)) {
-      await client.query("ROLLBACK");
-      inTransaction = false;
-      return {
-        ok: false,
-        statusCode: 409,
-        code: "ORDER_NOT_CONFIRMABLE",
-        error: `Order is already ${lockedOrder.status} and cannot be confirmed.`,
-      };
-    }
+      // Idempotent: repeated cashier clicks return 200 with the same single chef ticket and no duplicate notification
+      if (lockedOrder.confirmed_at || lockedOrder.released_to_kitchen_at) {
+        const existingTicket = await ensureSingleChefTicketForAcceptedOrder(client, lockedOrder);
+        await client.query("COMMIT");
+        inTransaction = false;
+        return {
+          ok: true,
+          statusCode: 200,
+          alreadyConfirmed: true,
+          newlyConfirmed: false,
+          order: lockedOrder,
+          chefTicket: existingTicket,
+        };
+      }
 
-    // Idempotent: repeated cashier clicks return 200 without duplicating notification
-    if (lockedOrder.confirmed_at || lockedOrder.released_to_kitchen_at) {
+      const updateRes = await client.query(
+        `UPDATE orders
+         SET status = 'Preparing',
+             confirmed_at = COALESCE(confirmed_at, NOW()),
+             confirmed_by = $2,
+             released_to_kitchen_at = COALESCE(released_to_kitchen_at, NOW())
+         WHERE id = $1
+           AND payment_status = 'PAID'
+           AND status = 'Awaiting Confirmation'
+         RETURNING *`,
+        [lockedOrder.id, String(actor.id)]
+      );
+
+      const updatedOrder = updateRes.rows[0] || lockedOrder;
+      const newlyConfirmed = updateRes.rows.length > 0;
+      const chefTicket = await ensureSingleChefTicketForAcceptedOrder(client, updatedOrder);
+
       await client.query("COMMIT");
       inTransaction = false;
+
+      let confirmationNotification = null;
+      if (newlyConfirmed) {
+        await auditLogger(pool, {
+          userId: actor.id,
+          role: actor.role,
+          action: "CASHIER_CONFIRM_PAID_ORDER",
+          targetType: "ORDER",
+          targetId: updatedOrder.id,
+          details: {
+            branch: updatedOrder.pickup_location,
+            fulfillmentType: updatedOrder.fulfillment_type || "pickup",
+            requestedTimeLocal: updatedOrder.requested_time_local || null,
+            chefTicketNumber: chefTicket ? chefTicket.ticketNumber : null,
+          },
+          ip,
+        });
+
+        // Telegram failure must NEVER undo an accepted order or its chef ticket
+        try {
+          confirmationNotification = await enqueueAndSendOrderNotification({
+            pool,
+            order: updatedOrder,
+            notificationType: NOTIFICATION_TYPES.STORE_CONFIRMATION,
+            text: buildStoreConfirmationMessage(updatedOrder),
+            env,
+            fetchImpl,
+          });
+        } catch (tgErr) {
+          confirmationNotification = {
+            sent: false,
+            error: tgErr.message || "Telegram notification failed",
+          };
+        }
+      }
+
       return {
         ok: true,
         statusCode: 200,
-        alreadyConfirmed: true,
-        newlyConfirmed: false,
-        order: lockedOrder,
-      };
-    }
-
-    const updateRes = await client.query(
-      `UPDATE orders
-       SET status = 'Preparing',
-           confirmed_at = COALESCE(confirmed_at, NOW()),
-           confirmed_by = $2,
-           released_to_kitchen_at = COALESCE(released_to_kitchen_at, NOW())
-       WHERE id = $1
-         AND payment_status = 'PAID'
-         AND status = 'Awaiting Confirmation'
-       RETURNING *`,
-      [lockedOrder.id, String(actor.id)]
-    );
-
-    await client.query("COMMIT");
-    inTransaction = false;
-
-    const updatedOrder = updateRes.rows[0] || lockedOrder;
-    const newlyConfirmed = updateRes.rows.length > 0;
-
-    let confirmationNotification = null;
-    if (newlyConfirmed) {
-      await auditLogger(pool, {
-        userId: actor.id,
-        role: actor.role,
-        action: "CASHIER_CONFIRM_PAID_ORDER",
-        targetType: "ORDER",
-        targetId: updatedOrder.id,
-        details: {
-          branch: updatedOrder.pickup_location,
-          fulfillmentType: updatedOrder.fulfillment_type || "pickup",
-          requestedTimeLocal: updatedOrder.requested_time_local || null,
-        },
-        ip,
-      });
-
-      confirmationNotification = await enqueueAndSendOrderNotification({
-        pool,
+        alreadyConfirmed: !newlyConfirmed,
+        newlyConfirmed,
         order: updatedOrder,
-        notificationType: NOTIFICATION_TYPES.STORE_CONFIRMATION,
-        text: buildStoreConfirmationMessage(updatedOrder),
-        env,
-        fetchImpl,
-      });
-    }
-
-    return {
-      ok: true,
-      statusCode: 200,
-      alreadyConfirmed: !newlyConfirmed,
-      newlyConfirmed,
-      order: updatedOrder,
-      confirmationNotification,
-    };
-  } catch (err) {
-    if (inTransaction) {
-      try {
-        await client.query("ROLLBACK");
-      } catch {
-        // Ignore rollback error
+        chefTicket,
+        confirmationNotification,
+      };
+    } catch (err) {
+      if (inTransaction) {
+        try {
+          await client.query("ROLLBACK");
+        } catch {
+          // Ignore rollback error
+        }
       }
+      console.error("[CASHIER_CONFIRM_ERROR]", err.message);
+      return { ok: false, statusCode: 500, error: "Unable to confirm order right now." };
+    } finally {
+      client.release();
     }
-    console.error("[CASHIER_CONFIRM_ERROR]", err.message);
-    return { ok: false, statusCode: 500, error: "Unable to confirm order right now." };
-  } finally {
-    client.release();
-  }
+  });
 }

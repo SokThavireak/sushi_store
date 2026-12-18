@@ -153,138 +153,172 @@
       <span>No orders found.</span>
     </div>
   <% } %>
-  <div class="p-6 border-b border-gray-100 dark:border-gray-700 flex justify-between items-center">
-    <h3 class="font-bold text-gray-800 dark:text-white text-lg">Order Management</h3>
-    <span class="text-xs font-bold bg-orange-100 dark:bg-orange-900/40 text-orange-700 dark:text-orange-400 px-2 py-1 rounded">
+  <div class="p-6 border-b border-gray-100 dark:border-gray-700 flex flex-wrap justify-between items-center gap-3">
+    <div>
+      <div class="flex items-center gap-2.5">
+        <h3 class="font-bold text-gray-800 dark:text-white text-lg">Branch Order Queue</h3>
+        <span class="text-xs font-bold bg-indigo-100 dark:bg-indigo-900/40 text-indigo-700 dark:text-indigo-300 px-2.5 py-1 rounded-full">
+          <i class="fa-solid fa-store mr-1"></i>
+          <%= (typeof branchScopeName !== 'undefined' && branchScopeName) ? branchScopeName : 'All Branches' %>
+        </span>
+      </div>
+      <p class="text-xs text-gray-500 dark:text-gray-400 mt-1">
+        Orders waiting for cashier confirmation or dine-in checkout appear first.
+      </p>
+    </div>
+    <div class="flex items-center gap-2">
+      <% const waitingCount = (orders || []).filter(o => o.waitingForCashier || o.status === 'Awaiting Confirmation' || (o.order_channel !== 'online' && String(o.payment_status || 'UNPAID').toUpperCase() !== 'PAID' && o.status !== 'Cancelled' && o.status !== 'Refunded')).length; %>
+      <span class="text-xs font-bold bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 px-2.5 py-1 rounded-full">
+        Waiting Action: <%= waitingCount %>
+      </span>
+      <span class="text-xs font-bold bg-orange-100 dark:bg-orange-900/40 text-orange-700 dark:text-orange-400 px-2.5 py-1 rounded-full">
         Total: <%= orders.length %>
-    </span>
+      </span>
+      <a href="/admin/kitchen" class="px-3 py-1.5 bg-gray-900 dark:bg-gray-800 hover:bg-gray-800 dark:hover:bg-gray-700 text-white rounded-lg text-xs font-bold transition flex items-center gap-1.5 border border-gray-700">
+        <i class="fa-solid fa-fire-burner text-orange-400"></i> Chef View
+      </a>
+    </div>
   </div>
 
   <div class="overflow-x-auto">
     <table class="w-full text-left">
-      <thead class="bg-gray-50 dark:bg-gray-900 text-gray-500 dark:text-gray-400 text-sm">
+      <thead class="bg-gray-50 dark:bg-gray-900 text-gray-500 dark:text-gray-400 text-xs uppercase tracking-wider">
         <tr>
-          <th class="p-4">ID</th>
-          <th class="p-4">Date</th>
-          <th class="p-4">Table</th>
-          <th class="p-4">Customer</th> 
-          <th class="p-4">Store</th>
-<th class="p-4">Address</th>
+          <th class="p-4">Order / Wait</th>
+          <th class="p-4">Branch</th>
+          <th class="p-4">Channel & Method</th>
           <th class="p-4">Total</th>
-          <th class="p-4">Status</th>
-          <th class="p-4 text-right">Actions</th>
+          <th class="p-4">Payment Status</th>
+          <th class="p-4">Preparation Status</th>
+          <th class="p-4 text-right">Next Action</th>
         </tr>
       </thead>
       <tbody class="divide-y divide-gray-100 dark:divide-gray-700">
         <% if (orders.length > 0) { %>
             <% orders.forEach(order => { %>
-              <tr class="<%= (order.status === 'Cancel Requested' || order.status === 'Refund Requested') ? 'bg-orange-50 dark:bg-orange-900/20' : 'hover:bg-gray-50 dark:hover:bg-gray-700/50' %> transition-colors border-gray-100 dark:border-gray-700">
+              <% const isOnline = String(order.order_channel || '').toLowerCase() === 'online'; %>
+              <% const payUpper = String(order.payment_status || 'UNPAID').toUpperCase(); %>
+              <% const isWaiting = order.waitingForCashier || order.status === 'Awaiting Confirmation' || (!isOnline && payUpper !== 'PAID' && order.status !== 'Cancelled' && order.status !== 'Refunded'); %>
+              <tr data-order-id="<%= order.id %>" data-waiting-cashier="<%= isWaiting ? 'true' : 'false' %>" class="<%= (order.status === 'Awaiting Confirmation') ? 'bg-amber-50/70 dark:bg-amber-950/20' : (order.status === 'Cancel Requested' || order.status === 'Refund Requested') ? 'bg-orange-50 dark:bg-orange-900/20' : 'hover:bg-gray-50 dark:hover:bg-gray-700/50' %> transition-colors border-gray-100 dark:border-gray-700">
                 
-                <td class="p-4 font-mono text-xs text-gray-600 dark:text-gray-400">#<%= order.id %></td>
-                
-                <td class="p-4 text-xs font-bold text-gray-600 dark:text-gray-300">
-                    <%= new Date(order.created_at).toLocaleDateString() %>
-                    <span class="block font-normal text-gray-400"><%= new Date(order.created_at).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'}) %></span>
-                </td>
-
-                <td class="p-4 font-bold text-indigo-600 dark:text-indigo-400">
-                    <% if(order.table_number) { %>
-                         <span class="bg-indigo-50 dark:bg-indigo-900/30 px-2 py-1 rounded text-xs">Table <%= order.table_number %></span>
-                    <% } else { %>
-                        <span class="text-gray-400 text-xs italic">Takeout</span>
-                    <% } %>
+                <td class="p-4">
+                    <div class="font-mono font-bold text-sm text-gray-800 dark:text-white">#<%= order.id %></div>
+                    <div class="mt-1 inline-flex items-center gap-1 text-[11px] font-semibold <%= isWaiting ? 'text-amber-700 dark:text-amber-300' : 'text-gray-500 dark:text-gray-400' %>">
+                        <i class="fa-regular fa-clock text-[10px]"></i>
+                        <span><%= order.elapsedDisplay || '—' %></span>
+                    </div>
+                    <span class="block text-[11px] text-gray-400 mt-0.5">
+                        <%= new Date(order.created_at).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'}) %>
+                    </span>
                 </td>
 
                 <td class="p-4">
-                    <div class="flex flex-col">
-                        <% if(order.user_name) { %>
-                              <span class="font-bold text-sm text-gray-800 dark:text-white"><%= order.user_name %></span>
-                        <% } else { %>
-                             <span class="text-sm text-gray-500 dark:text-gray-400 italic"><%= order.email || 'Guest' %></span>
-                        <% } %>
-                    </div>
+                    <div class="text-sm font-semibold text-gray-800 dark:text-gray-200"><%= order.pickup_location || 'Main Branch' %></div>
+                    <div class="text-xs text-gray-500 dark:text-gray-400 truncate max-w-[180px]"><%= order.email || order.user_name || 'Guest' %></div>
                 </td>
 
-                <td class="p-4 text-sm text-gray-800 dark:text-gray-300"><%= order.pickup_location %></td>
-<td class="p-4 text-sm text-gray-800 dark:text-gray-300"><%= order.location_address || 'N/A' %></td>
-                 
-                <td class="p-4 font-bold text-gray-800 dark:text-white"><%= Number(order.total_price).toFixed(2) %> $</td>
+                <td class="p-4">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                        <span class="px-2 py-0.5 rounded text-[11px] font-bold <%= isOnline ? 'bg-sky-100 dark:bg-sky-900/40 text-sky-700 dark:text-sky-300' : 'bg-purple-100 dark:bg-purple-900/40 text-purple-700 dark:text-purple-300' %>">
+                            <%= order.channelLabel || (isOnline ? 'Online' : 'Dine-In') %>
+                        </span>
+                        <span class="px-2 py-0.5 rounded text-[11px] font-bold bg-indigo-50 dark:bg-indigo-900/30 text-indigo-700 dark:text-indigo-300">
+                            <%= order.methodLabel || (order.table_number ? ('Table ' + order.table_number) : (order.fulfillment_type === 'delivery' ? 'Delivery' : 'Self-pickup')) %>
+                        </span>
+                    </div>
+                    <% if (order.fulfillment_type === 'delivery' && order.delivery_location) { %>
+                        <div class="text-[11px] text-gray-500 dark:text-gray-400 mt-1 truncate max-w-[200px]"><%= order.delivery_location %></div>
+                    <% } else if (order.requested_time_local) { %>
+                        <div class="text-[11px] text-gray-500 dark:text-gray-400 mt-1">Req: <%= order.requested_time_local %></div>
+                    <% } %>
+                </td>
+
+                <td class="p-4 font-bold text-gray-800 dark:text-white">$<%= Number(order.total_price).toFixed(2) %></td>
+
+                <td class="p-4">
+                    <% if (payUpper === 'PAID') { %>
+                        <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300">
+                            <i class="fa-solid fa-circle-check text-[10px]"></i>
+                            <%= order.paymentBadgeLabel || ('Paid · ' + (order.payment_method || 'ABA KHQR')) %>
+                        </span>
+                    <% } else { %>
+                        <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300">
+                            <i class="fa-solid fa-wallet text-[10px]"></i>
+                            <%= order.paymentBadgeLabel || (payUpper === 'PENDING' ? 'Pending KHQR' : 'Unpaid') %>
+                        </span>
+                    <% } %>
+                </td>
                 
                 <td class="p-4">
                     <% if (order.status === 'Awaiting Confirmation') { %>
-                        <span class="bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300 px-2 py-1 rounded-full text-xs font-bold flex items-center w-fit gap-1">
-                            <i class="fa-solid fa-bell"></i> Paid · Awaiting Confirmation
+                        <span class="bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300 px-2.5 py-1 rounded-full text-xs font-bold inline-flex items-center gap-1">
+                            <i class="fa-solid fa-bell"></i> Awaiting cashier confirmation
                         </span>
                     <% } else if (order.status === 'Preparing') { %>
-                        <span class="bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-300 px-2 py-1 rounded-full text-xs font-bold flex items-center w-fit gap-1">
+                        <span class="bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-300 px-2.5 py-1 rounded-full text-xs font-bold inline-flex items-center gap-1">
                             <i class="fa-solid fa-fire-burner"></i> Preparing
                         </span>
                     <% } else if (order.status === 'Out for delivery') { %>
-                        <span class="bg-indigo-100 text-indigo-800 dark:bg-indigo-900/30 dark:text-indigo-300 px-2 py-1 rounded-full text-xs font-bold flex items-center w-fit gap-1">
+                        <span class="bg-indigo-100 text-indigo-800 dark:bg-indigo-900/30 dark:text-indigo-300 px-2.5 py-1 rounded-full text-xs font-bold inline-flex items-center gap-1">
                             <i class="fa-solid fa-motorcycle"></i> Out for delivery
                         </span>
                     <% } else if (order.status === 'Ready for pickup') { %>
-                        <span class="bg-teal-100 text-teal-800 dark:bg-teal-900/30 dark:text-teal-300 px-2 py-1 rounded-full text-xs font-bold flex items-center w-fit gap-1">
+                        <span class="bg-teal-100 text-teal-800 dark:bg-teal-900/30 dark:text-teal-300 px-2.5 py-1 rounded-full text-xs font-bold inline-flex items-center gap-1">
                             <i class="fa-solid fa-bag-shopping"></i> Ready for pickup
                         </span>
                     <% } else if (order.status === 'Delivered' || order.status === 'Collected') { %>
-                        <span class="bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-300 px-2 py-1 rounded-full text-xs font-bold flex items-center w-fit gap-1">
+                        <span class="bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-300 px-2.5 py-1 rounded-full text-xs font-bold inline-flex items-center gap-1">
                             <i class="fa-solid fa-check-double"></i> <%= order.status %>
                         </span>
                     <% } else if (order.status === 'Pending') { %>
-                        <span class="bg-yellow-100 text-yellow-800 dark:bg-yellow-900/30 dark:text-yellow-300 px-2 py-1 rounded-full text-xs font-bold flex items-center w-fit gap-1">
+                        <span class="bg-yellow-100 text-yellow-800 dark:bg-yellow-900/30 dark:text-yellow-300 px-2.5 py-1 rounded-full text-xs font-bold inline-flex items-center gap-1">
                             <i class="fa-regular fa-clock"></i> Pending
                         </span>
                     <% } else if (order.status === 'Completed') { %>
-                        <span class="bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-300 px-2 py-1 rounded-full text-xs font-bold flex items-center w-fit gap-1">
+                        <span class="bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-300 px-2.5 py-1 rounded-full text-xs font-bold inline-flex items-center gap-1">
                             <i class="fa-solid fa-check"></i> Completed
                         </span>
                     <% } else if (order.status === 'Processing') { %>
-                        <span class="bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-300 px-2 py-1 rounded-full text-xs font-bold flex items-center w-fit gap-1">
+                        <span class="bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-300 px-2.5 py-1 rounded-full text-xs font-bold inline-flex items-center gap-1">
                              <i class="fa-solid fa-spinner fa-spin"></i> Processing
                         </span>
                     <% } else if (order.status === 'Cancel Requested') { %>
-                        <span class="bg-orange-100 text-orange-800 dark:bg-orange-900/30 dark:text-orange-300 px-2 py-1 rounded-full text-xs font-bold flex items-center w-fit gap-1 animate-pulse">
+                        <span class="bg-orange-100 text-orange-800 dark:bg-orange-900/30 dark:text-orange-300 px-2.5 py-1 rounded-full text-xs font-bold inline-flex items-center gap-1 animate-pulse">
                             <i class="fa-solid fa-ban"></i> Cancel Req
                         </span>
                     <% } else if (order.status === 'Refund Requested') { %>
-                         <span class="bg-purple-100 text-purple-800 dark:bg-purple-900/30 dark:text-purple-300 px-2 py-1 rounded-full text-xs font-bold flex items-center w-fit gap-1 animate-pulse">
+                         <span class="bg-purple-100 text-purple-800 dark:bg-purple-900/30 dark:text-purple-300 px-2.5 py-1 rounded-full text-xs font-bold inline-flex items-center gap-1 animate-pulse">
                             <i class="fa-solid fa-rotate-left"></i> Refund Req
                         </span>
                     <% } else if (order.status === 'Cancelled') { %>
-                        <span class="bg-red-100 text-red-800 dark:bg-red-900/30 dark:text-red-300 px-2 py-1 rounded-full text-xs font-bold flex items-center w-fit gap-1">
+                        <span class="bg-red-100 text-red-800 dark:bg-red-900/30 dark:text-red-300 px-2.5 py-1 rounded-full text-xs font-bold inline-flex items-center gap-1">
                              <i class="fa-solid fa-ban"></i> Cancelled
                         </span>
                     <% } else if (order.status === 'Refunded') { %>
-                        <span class="bg-purple-100 text-purple-800 dark:bg-purple-900/30 dark:text-purple-300 px-2 py-1 rounded-full text-xs font-bold flex items-center w-fit gap-1">
+                        <span class="bg-purple-100 text-purple-800 dark:bg-purple-900/30 dark:text-purple-300 px-2.5 py-1 rounded-full text-xs font-bold inline-flex items-center gap-1">
                             <i class="fa-solid fa-rotate-left"></i> Refunded
                         </span>
                     <% } %>
+                    <% if (order.chef_ticket_number) { %>
+                        <span class="block text-[11px] font-mono text-gray-400 mt-1"><%= order.chef_ticket_number %></span>
+                    <% } %>
                 </td>
                 
-                <td class="p-4 flex justify-end gap-2 items-center">
-                    
-                    <% if (order.order_channel === 'online') { %>
-                        <span class="px-2.5 py-1 bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 rounded text-[11px] font-bold">
-                            Online · Verified Paid
-                        </span>
-                    <% } else { %>
+                <td class="p-4">
+                  <div class="flex flex-wrap justify-end gap-2 items-center">
+                    <% if (!isOnline || order.chef_ticket_number) { %>
                         <button type="button" onclick="viewChefTicket('<%= order.id %>')" class="px-2.5 py-1.5 bg-gray-100 dark:bg-gray-800 hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 rounded-lg text-xs font-bold transition">
                             <i class="fa-solid fa-fire-burner mr-1"></i> Ticket
                         </button>
-                        <% if (String(order.payment_status || '').toUpperCase() === 'PAID') { %>
-                            <span class="px-2.5 py-1 bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 rounded text-[11px] font-bold">
-                                Paid · <%= order.payment_method %>
-                            </span>
+                    <% } %>
+                    <% if (!isOnline) { %>
+                        <% if (payUpper === 'PAID') { %>
                             <button type="button" onclick="viewCustomerReceipt('<%= order.id %>')" class="px-2.5 py-1.5 bg-indigo-50 dark:bg-indigo-900/30 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 rounded-lg text-xs font-bold transition">
                                 <i class="fa-solid fa-receipt mr-1"></i> Receipt
                             </button>
                         <% } else if (order.status !== 'Cancelled' && order.status !== 'Refunded') { %>
-                            <span class="px-2 py-1 bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 rounded text-[11px] font-bold">
-                                <%= order.payment_status || 'UNPAID' %>
-                            </span>
                             <button type="button" onclick="checkoutOrder('<%= order.id %>', '<%= order.total_price %>')" 
-                                    class="px-3 py-1.5 bg-emerald-500 hover:bg-emerald-600 text-white rounded-lg text-xs font-bold transition shadow-sm flex items-center gap-1">
+                                    class="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold transition shadow-sm flex items-center gap-1">
                                 <i class="fa-solid fa-cash-register"></i> Checkout
                             </button>
                         <% } %>
@@ -318,9 +352,9 @@
                         </form>
 
                     <% } else if (order.status === 'Awaiting Confirmation') { %>
-                        <form action="/admin/orders/<%= order.id %>/confirm" method="POST" onsubmit="return confirmAction(event, 'Confirm paid order and release to Preparing?')">
+                        <form action="/admin/orders/<%= order.id %>/confirm" method="POST" onsubmit="return confirmAction(event, 'Accept paid order and create chef ticket?')">
                             <button type="submit" class="px-3 py-1.5 bg-emerald-600 text-white hover:bg-emerald-700 rounded-lg text-xs font-bold transition shadow-sm">
-                                <i class="fa-solid fa-check mr-1"></i> Confirm Order
+                                <i class="fa-solid fa-check mr-1"></i> Accept & Send to Kitchen
                             </button>
                         </form>
                     <% } else if (order.status === 'Preparing' && order.fulfillment_type === 'delivery') { %>
@@ -386,42 +420,41 @@
                         </form>
 
                         <% if (user && user.role !== 'user') { %>
-                        <!-- Delete order button for pending orders -->
-                        <form action="/admin/order/delete/<%= order.id %>" method="POST" onsubmit="return doubleDeleteConfirm(event)" class="inline-block ml-2">
+                        <form action="/admin/order/delete/<%= order.id %>" method="POST" onsubmit="return doubleDeleteConfirm(event)" class="inline-block ml-1">
                             <input type="hidden" name="_method" value="DELETE">
                             <button type="submit" class="px-2 py-1 bg-red-50 dark:bg-red-900/30 text-red-600 dark:text-red-400 rounded hover:bg-red-100 dark:hover:bg-red-900/50 text-xs font-bold transition">
                                 <i class="fa-solid fa-trash"></i>
                             </button>
                         </form>
 
-                        <a href="/admin/order/edit/<%= order.id %>" onclick="return doubleEditConfirm(event)" class="px-3 py-1.5 text-gray-400 hover:text-indigo-600 transition">
-                             <i class="fa-solid fa-pen-to-square text-lg"></i>
+                        <a href="/admin/order/edit/<%= order.id %>" onclick="return doubleEditConfirm(event)" class="px-2 py-1 text-gray-400 hover:text-indigo-600 transition">
+                             <i class="fa-solid fa-pen-to-square text-base"></i>
                         </a>
                         <% } %>
 
                     <% } else { %>
 
                         <% if (user && user.role !== 'user') { %>
-                         <a href="/admin/order/edit/<%= order.id %>" onclick="return doubleEditConfirm(event)" class="px-3 py-1 bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 rounded hover:bg-blue-100 dark:hover:bg-blue-900/50 text-xs font-bold transition flex items-center">
+                         <a href="/admin/order/edit/<%= order.id %>" onclick="return doubleEditConfirm(event)" class="px-2.5 py-1.5 bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 rounded hover:bg-blue-100 dark:hover:bg-blue-900/50 text-xs font-bold transition flex items-center">
                              <i class="fa-solid fa-pen-to-square"></i>
                         </a>
 
                         <form action="/admin/order/delete/<%= order.id %>" method="POST" onsubmit="return doubleDeleteConfirm(event)">
                             <input type="hidden" name="_method" value="DELETE">
-                            <button type="submit" class="px-3 py-1 bg-red-50 dark:bg-red-900/30 text-red-600 dark:text-red-400 rounded hover:bg-red-100 dark:hover:bg-red-900/50 text-xs font-bold transition">
+                            <button type="submit" class="px-2.5 py-1.5 bg-red-50 dark:bg-red-900/30 text-red-600 dark:text-red-400 rounded hover:bg-red-100 dark:hover:bg-red-900/50 text-xs font-bold transition">
                                 <i class="fa-solid fa-trash"></i>
                             </button>
                         </form>
                         <% } %>
 
                     <% } %>
-
+                  </div>
                 </td>
               </tr>
             <% }) %>
         <% } else { %>
             <tr>
-                <td colspan="8" class="p-8 text-center text-gray-500 dark:text-gray-400">No orders found.</td>
+                <td colspan="7" class="p-8 text-center text-gray-500 dark:text-gray-400">No orders found.</td>
             </tr>
         <% } %>
       </tbody>

@@ -83,15 +83,28 @@ async function verifyStaffBranchAccess(client, actor, order) {
   if (!actor || !isStaffUser(actor)) {
     return { allowed: false, statusCode: 403, error: "Staff privileges required." };
   }
-  if (
-    ["cashier", "store_manager", "staff"].includes(String(actor.role || "").toLowerCase()) &&
-    actor.assigned_location_id
-  ) {
+  if (["cashier", "store_manager", "staff"].includes(String(actor.role || "").toLowerCase())) {
+    if (!actor.assigned_location_id) {
+      return {
+        allowed: false,
+        statusCode: 403,
+        code: "WRONG_BRANCH",
+        error: "No valid branch assignment found for your account.",
+      };
+    }
     const locRes = await client.query("SELECT name FROM locations WHERE id = $1", [
       actor.assigned_location_id,
     ]);
     const assignedBranch = locRes.rows[0]?.name || null;
-    if (assignedBranch && order.pickup_location && order.pickup_location !== assignedBranch) {
+    if (!assignedBranch) {
+      return {
+        allowed: false,
+        statusCode: 403,
+        code: "WRONG_BRANCH",
+        error: "Assigned branch could not be verified.",
+      };
+    }
+    if (order && order.pickup_location && order.pickup_location !== assignedBranch) {
       return {
         allowed: false,
         statusCode: 403,
@@ -167,8 +180,9 @@ async function ensureSingleCustomerReceipt(client, { order, paymentMethod, tranI
 
 /**
  * Retrieve the single persisted chef ticket for an order (never creates a second ticket).
+ * Enforces branch access when actor is provided.
  */
-export async function getChefTicketForOrder({ pool, orderId }) {
+export async function getChefTicketForOrder({ pool, orderId, actor = null }) {
   const res = await pool.query(
     "SELECT * FROM chef_tickets WHERE order_id = $1 LIMIT 1",
     [orderId]
@@ -176,17 +190,32 @@ export async function getChefTicketForOrder({ pool, orderId }) {
   if (res.rows.length === 0) {
     return { ok: false, statusCode: 404, error: "Chef ticket not found for this order." };
   }
+  const ticketRow = res.rows[0];
+  if (actor) {
+    const branchCheck = await verifyStaffBranchAccess(pool, actor, {
+      pickup_location: ticketRow.branch,
+    });
+    if (!branchCheck.allowed) {
+      return {
+        ok: false,
+        statusCode: branchCheck.statusCode,
+        code: branchCheck.code,
+        error: branchCheck.error,
+      };
+    }
+  }
   return {
     ok: true,
     statusCode: 200,
-    chefTicket: formatChefTicket(res.rows[0]),
+    chefTicket: formatChefTicket(ticketRow),
   };
 }
 
 /**
  * Retrieve / reprint the single persisted customer receipt for a settled order.
+ * Enforces branch access when actor is provided.
  */
-export async function getCustomerReceiptForOrder({ pool, orderId }) {
+export async function getCustomerReceiptForOrder({ pool, orderId, actor = null }) {
   const res = await pool.query(
     "SELECT * FROM customer_receipts WHERE order_id = $1 LIMIT 1",
     [orderId]
@@ -194,10 +223,24 @@ export async function getCustomerReceiptForOrder({ pool, orderId }) {
   if (res.rows.length === 0) {
     return { ok: false, statusCode: 404, error: "Customer receipt has not been issued for this order." };
   }
+  const receiptRow = res.rows[0];
+  if (actor) {
+    const branchCheck = await verifyStaffBranchAccess(pool, actor, {
+      pickup_location: receiptRow.branch,
+    });
+    if (!branchCheck.allowed) {
+      return {
+        ok: false,
+        statusCode: branchCheck.statusCode,
+        code: branchCheck.code,
+        error: branchCheck.error,
+      };
+    }
+  }
   return {
     ok: true,
     statusCode: 200,
-    receipt: formatCustomerReceipt(res.rows[0], { reprint: true }),
+    receipt: formatCustomerReceipt(receiptRow, { reprint: true }),
   };
 }
 
