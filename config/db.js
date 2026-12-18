@@ -96,6 +96,17 @@ if (isDemoMode) {
             ON orders (user_id, checkout_fingerprint)
             WHERE order_channel = 'online' AND payment_status = 'PENDING' AND checkout_fingerprint IS NOT NULL
         `);
+        await client.query(`
+          ALTER TABLE users
+            ADD COLUMN IF NOT EXISTS telegram_user_id BIGINT NULL,
+            ADD COLUMN IF NOT EXISTS telegram_username VARCHAR(100) NULL,
+            ADD COLUMN IF NOT EXISTS telegram_display_name VARCHAR(200) NULL
+        `);
+        await client.query(`
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_users_telegram_user_id_unique
+            ON users (telegram_user_id)
+            WHERE telegram_user_id IS NOT NULL
+        `);
       } catch (tableErr) {
         // Suppress error if table exists or insufficient permissions
       }

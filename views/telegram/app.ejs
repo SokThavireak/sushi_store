@@ -1,0 +1,966 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title><%= title %></title>
+
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@400;500;600&family=Cormorant+Garamond:ital,wght@0,400;0,500;0,600;1,400&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" />
+
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            canvas: {
+              DEFAULT: '#0B0C10',
+              card: '#12141A',
+              surface: '#181A22',
+            },
+            gold: {
+              DEFAULT: '#C5A880',
+              light: '#E3CCA8',
+              dark: '#8C714E',
+            },
+            sand: {
+              DEFAULT: '#F5F5F0',
+              muted: '#9E9EA7',
+            },
+            crimson: {
+              DEFAULT: '#8B2635',
+            },
+          },
+          fontFamily: {
+            serif: ['"Cormorant Garamond"', 'serif'],
+            cinzel: ['"Cinzel"', 'serif'],
+            sans: ['"Plus Jakarta Sans"', 'sans-serif'],
+          },
+        },
+      },
+    };
+  </script>
+
+  <style>
+    body {
+      background-color: #0B0C10;
+      color: #F5F5F0;
+      font-family: "Plus Jakarta Sans", sans-serif;
+      padding-bottom: 84px;
+    }
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+    .tg-tab-btn[aria-selected="true"] {
+      color: #C5A880;
+    }
+    .tg-tab-btn[aria-selected="true"] .tg-tab-indicator {
+      opacity: 1;
+    }
+  </style>
+</head>
+<body class="bg-[#0B0C10] text-sand min-h-screen antialiased">
+
+  <!-- Sticky Header -->
+  <header class="sticky top-0 z-30 bg-[#0B0C10]/95 backdrop-blur-md border-b border-white/10 px-4 py-3.5">
+    <div class="max-w-md mx-auto flex items-center justify-between gap-3">
+      <div>
+        <span class="font-cinzel text-base tracking-[0.26em] text-[#F5F5F0] block leading-none">MURAKAMI</span>
+        <span class="text-[9px] uppercase tracking-[0.26em] text-gold block mt-1">Telegram Pickup Atelier</span>
+      </div>
+      <div class="text-right">
+        <span id="tg-customer-name" class="text-[11px] text-sand-muted block truncate max-w-[140px]">Connecting…</span>
+        <span id="tg-cart-header-total" class="text-xs font-semibold text-gold">$0.00</span>
+      </div>
+    </div>
+  </header>
+
+  <!-- Toast Banner -->
+  <div id="tg-toast" role="status" aria-live="polite" class="fixed top-16 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-md hidden px-4 py-3 bg-[#181A22] border border-gold/50 text-xs text-sand shadow-2xl"></div>
+
+  <main class="max-w-md mx-auto px-4 pt-4">
+    <!-- Auth Error State (shown when opened outside Telegram or invalid initData) -->
+    <section id="tg-auth-error" class="hidden bg-[#12141A] border border-crimson/50 p-6 text-center space-y-3 my-8">
+      <i class="fa-solid fa-shield-halved text-gold text-2xl"></i>
+      <h1 class="font-serif text-2xl uppercase tracking-[0.08em] text-white">Open In Telegram</h1>
+      <p id="tg-auth-error-msg" class="text-xs text-sand-muted leading-relaxed">
+        Please launch Murakami Sushi from the Telegram bot using the Order Sushi button so we can verify your account and restore your cart.
+      </p>
+    </section>
+
+    <!-- Loading Skeleton -->
+    <section id="tg-loading" class="py-16 text-center space-y-3">
+      <i class="fa-solid fa-spinner fa-spin text-gold text-xl"></i>
+      <p class="text-xs uppercase tracking-[0.24em] text-sand-muted">Preparing Atelier Menu…</p>
+    </section>
+
+    <!-- TAB 1: MENU -->
+    <section id="view-menu" class="hidden space-y-4" aria-label="Menu">
+      <div class="relative">
+        <i class="fa-solid fa-magnifying-glass absolute left-3.5 top-3.5 text-sand-muted text-xs"></i>
+        <input
+          id="menu-search"
+          type="search"
+          placeholder="Search sushi, nigiri, rolls…"
+          class="w-full bg-[#12141A] border border-white/10 pl-9 pr-4 py-2.5 text-xs text-sand placeholder:text-sand-muted/60 focus:outline-none focus:border-gold"
+        />
+      </div>
+
+      <div id="menu-categories" class="flex gap-2 overflow-x-auto no-scrollbar pb-1"></div>
+      <div id="menu-grid" class="grid grid-cols-1 gap-3"></div>
+    </section>
+
+    <!-- TAB 2: CART -->
+    <section id="view-cart" class="hidden space-y-4" aria-label="Cart">
+      <div class="flex items-baseline justify-between border-b border-white/10 pb-3">
+        <div>
+          <span class="text-[10px] uppercase tracking-[0.26em] text-gold block">Pickup Bag</span>
+          <h2 class="font-serif text-2xl uppercase tracking-[0.06em] text-white">Your Cart</h2>
+        </div>
+        <span id="cart-item-count-label" class="text-xs text-sand-muted">0 items</span>
+      </div>
+
+      <div id="cart-payment-unavailable" class="hidden p-4 bg-[#181A22] border border-gold/40 text-xs text-sand-muted leading-relaxed">
+        <div class="flex items-start gap-2.5">
+          <i class="fa-solid fa-circle-info text-gold mt-0.5"></i>
+          <div>
+            <p class="text-sand font-semibold uppercase tracking-[0.14em] text-[10px] mb-1">Online Payment Unavailable</p>
+            <p id="cart-payment-unavailable-text"></p>
+          </div>
+        </div>
+      </div>
+
+      <div id="cart-items-list" class="space-y-2.5"></div>
+
+      <div id="cart-checkout-panel" class="hidden bg-[#12141A] border border-white/10 p-4 space-y-4">
+        <div>
+          <label for="pickup-location-select" class="block text-[10px] uppercase tracking-[0.22em] text-gold mb-2">
+            Pickup Location
+          </label>
+          <select
+            id="pickup-location-select"
+            class="w-full bg-[#181A22] border border-white/15 px-3.5 py-3 text-xs text-sand focus:outline-none focus:border-gold"
+          ></select>
+        </div>
+
+        <div class="flex items-center justify-between border-t border-white/10 pt-3">
+          <span class="text-[11px] uppercase tracking-[0.2em] text-sand-muted">Server Total (USD)</span>
+          <span id="cart-subtotal-value" class="font-serif text-2xl text-gold">$0.00</span>
+        </div>
+
+        <button
+          id="tg-checkout-btn"
+          type="button"
+          class="w-full py-3.5 bg-gold text-[#0B0C10] text-xs font-semibold uppercase tracking-[0.22em] border border-gold hover:bg-transparent hover:text-gold transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+        >
+          Pay with ABA KHQR
+        </button>
+        <p class="text-[11px] text-sand-muted text-center">
+          Verified ABA PayWay KHQR only · Kitchen releases automatically upon confirmation.
+        </p>
+      </div>
+    </section>
+
+    <!-- TAB 3: PAYMENT -->
+    <section id="view-payment" class="hidden space-y-4" aria-label="Payment">
+      <div id="payment-empty" class="bg-[#12141A] border border-white/10 p-6 text-center space-y-3">
+        <i class="fa-solid fa-qrcode text-gold text-2xl"></i>
+        <h2 class="font-serif text-2xl uppercase tracking-[0.06em] text-white">No Active Payment</h2>
+        <p class="text-xs text-sand-muted">Start a pickup order from your cart to generate an ABA PayWay KHQR code.</p>
+        <button type="button" data-goto-tab="menu" class="px-6 py-2.5 border border-gold/60 text-gold text-xs uppercase tracking-[0.2em]">
+          Browse Menu
+        </button>
+      </div>
+
+      <div id="payment-active-card" class="hidden bg-[#12141A] border border-white/10 p-5 space-y-5">
+        <div class="text-center border-b border-white/10 pb-4">
+          <span class="text-[10px] uppercase tracking-[0.28em] text-gold block mb-1">ABA PayWay KHQR · Verified Settlement</span>
+          <h2 id="tg-payment-heading" class="font-serif text-2xl uppercase tracking-[0.08em] text-white">Complete Payment</h2>
+          <p id="tg-payment-meta" class="text-[11px] text-sand-muted font-mono mt-1.5"></p>
+        </div>
+
+        <div class="bg-[#181A22] border border-white/10 p-4 flex items-center justify-between gap-3">
+          <div>
+            <span id="tg-payment-amount-label" class="text-[10px] uppercase tracking-[0.2em] text-sand-muted block">Total Due (USD)</span>
+            <span id="tg-payment-amount" class="font-serif text-3xl text-gold">$0.00</span>
+          </div>
+          <div class="text-right space-y-1.5">
+            <div>
+              <span class="text-[10px] uppercase tracking-[0.16em] text-sand-muted mr-1">Payment:</span>
+              <span id="tg-payment-status-badge" class="inline-block px-2 py-0.5 text-[10px] uppercase tracking-[0.16em] border border-gold/40 text-gold">PENDING</span>
+            </div>
+            <div>
+              <span class="text-[10px] uppercase tracking-[0.16em] text-sand-muted mr-1">Preparation:</span>
+              <span id="tg-order-status-badge" class="inline-block px-2 py-0.5 text-[10px] uppercase tracking-[0.16em] border border-white/15 text-sand">Awaiting Payment</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="bg-[#181A22] border border-white/10 p-3.5 text-xs text-sand-muted flex items-start gap-2.5">
+          <i id="tg-verify-icon" class="fa-solid fa-spinner fa-spin text-gold mt-0.5"></i>
+          <span id="tg-verify-text">Open ABA Mobile on this phone or scan the KHQR code with a second device.</span>
+        </div>
+
+        <!-- Same-phone ABA Mobile link & Second-device KHQR image -->
+        <div id="tg-payment-controls" class="space-y-4 text-center">
+          <a
+            id="tg-aba-deeplink-btn"
+            href="#"
+            class="hidden w-full py-3.5 bg-gold text-[#0B0C10] text-xs font-semibold uppercase tracking-[0.22em] flex items-center justify-center gap-2"
+          >
+            <i class="fa-solid fa-mobile-screen-button"></i>
+            <span>Open in ABA Mobile</span>
+          </a>
+
+          <div id="tg-qr-wrapper" class="hidden inline-block bg-white p-3.5 border border-gold/40">
+            <img id="tg-qr-image" src="" alt="ABA PayWay KHQR Code" class="w-52 h-52 object-contain mx-auto" />
+          </div>
+
+          <p class="text-[11px] text-sand-muted">
+            Paying on this phone? Tap <strong>Open in ABA Mobile</strong>, then return to Telegram. Paying on another device? Scan the KHQR above.
+          </p>
+
+          <button
+            id="tg-verify-btn"
+            type="button"
+            class="w-full py-3 border border-gold/60 text-gold text-xs uppercase tracking-[0.2em] hover:bg-gold hover:text-[#0B0C10] transition-colors"
+          >
+            <i class="fa-solid fa-rotate mr-1.5"></i> Check Payment Status
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: MY ORDERS -->
+    <section id="view-orders" class="hidden space-y-4" aria-label="My Orders">
+      <div class="flex items-baseline justify-between border-b border-white/10 pb-3">
+        <div>
+          <span class="text-[10px] uppercase tracking-[0.26em] text-gold block">Order Archive</span>
+          <h2 class="font-serif text-2xl uppercase tracking-[0.06em] text-white">My Orders</h2>
+        </div>
+        <button id="orders-refresh-btn" type="button" class="text-[11px] uppercase tracking-[0.18em] text-gold">
+          <i class="fa-solid fa-rotate mr-1"></i> Refresh
+        </button>
+      </div>
+      <div id="orders-list" class="space-y-3"></div>
+    </section>
+  </main>
+
+  <!-- Fixed Bottom Navigation -->
+  <nav class="fixed bottom-0 inset-x-0 z-40 bg-[#12141A]/95 backdrop-blur-md border-t border-white/10" aria-label="Telegram Mini App navigation">
+    <div class="max-w-md mx-auto grid grid-cols-4 text-center">
+      <button type="button" class="tg-tab-btn relative py-3 text-sand-muted flex flex-col items-center gap-1" data-tab="menu" aria-selected="true">
+        <span class="tg-tab-indicator opacity-0 absolute top-0 inset-x-4 h-[2px] bg-gold transition-opacity"></span>
+        <i class="fa-solid fa-utensils text-sm"></i>
+        <span class="text-[10px] uppercase tracking-[0.14em]">Menu</span>
+      </button>
+      <button type="button" class="tg-tab-btn relative py-3 text-sand-muted flex flex-col items-center gap-1" data-tab="cart" aria-selected="false">
+        <span class="tg-tab-indicator opacity-0 absolute top-0 inset-x-4 h-[2px] bg-gold transition-opacity"></span>
+        <span class="relative">
+          <i class="fa-solid fa-bag-shopping text-sm"></i>
+          <span id="nav-cart-badge" class="hidden absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 bg-gold text-[#0B0C10] text-[9px] font-bold rounded-full flex items-center justify-center">0</span>
+        </span>
+        <span class="text-[10px] uppercase tracking-[0.14em]">Cart</span>
+      </button>
+      <button type="button" class="tg-tab-btn relative py-3 text-sand-muted flex flex-col items-center gap-1" data-tab="payment" aria-selected="false">
+        <span class="tg-tab-indicator opacity-0 absolute top-0 inset-x-4 h-[2px] bg-gold transition-opacity"></span>
+        <i class="fa-solid fa-qrcode text-sm"></i>
+        <span class="text-[10px] uppercase tracking-[0.14em]">Payment</span>
+      </button>
+      <button type="button" class="tg-tab-btn relative py-3 text-sand-muted flex flex-col items-center gap-1" data-tab="orders" aria-selected="false">
+        <span class="tg-tab-indicator opacity-0 absolute top-0 inset-x-4 h-[2px] bg-gold transition-opacity"></span>
+        <i class="fa-solid fa-receipt text-sm"></i>
+        <span class="text-[10px] uppercase tracking-[0.14em]">Orders</span>
+      </button>
+    </div>
+  </nav>
+
+  <script>
+    (function () {
+      const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+      if (tg) {
+        try {
+          tg.ready();
+          tg.expand();
+          if (typeof tg.setHeaderColor === 'function') tg.setHeaderColor('#0B0C10');
+          if (typeof tg.setBackgroundColor === 'function') tg.setBackgroundColor('#0B0C10');
+        } catch {
+          // Ignore older Telegram client method errors
+        }
+      }
+
+      const state = {
+        token: null,
+        initData: tg && tg.initData ? tg.initData : '',
+        customer: null,
+        categories: [],
+        products: [],
+        locations: [],
+        cart: { items: [], itemCount: 0, subtotal: '0.00', currency: 'USD' },
+        activeOrder: null,
+        orders: [],
+        paymentAvailable: false,
+        paymentUnavailableReason: null,
+        selectedCategory: 'All',
+        searchQuery: '',
+        currentTab: 'menu',
+        checkoutInFlight: false,
+        verifyInFlight: false,
+        pollTimer: null,
+        checkoutAttemptKey: null,
+      };
+
+      function escapeHtml(str) {
+        return String(str == null ? '' : str)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      }
+
+      let toastTimer = null;
+      function showToast(message) {
+        const el = document.getElementById('tg-toast');
+        if (!el) return;
+        el.textContent = message;
+        el.classList.remove('hidden');
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => el.classList.add('hidden'), 3200);
+      }
+
+      async function apiFetch(url, options = {}) {
+        const headers = {
+          Accept: 'application/json',
+          ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+          ...(options.headers || {}),
+        };
+        if (state.token) {
+          headers.Authorization = `Bearer ${state.token}`;
+        } else if (state.initData) {
+          headers['X-Telegram-Init-Data'] = state.initData;
+        }
+        const res = await fetch(url, { ...options, headers });
+        const data = await res.json().catch(() => ({}));
+        return { ok: res.ok, status: res.status, data };
+      }
+
+      function computeCartIdempotencyKey(pickupLocation) {
+        const sig = state.cart.items
+          .map((i) => `${i.productId}x${i.quantity}`)
+          .sort()
+          .join(',');
+        return `tg-${state.customer ? state.customer.id : '0'}-${pickupLocation}-${sig}`;
+      }
+
+      function switchTab(tabName) {
+        state.currentTab = tabName;
+        ['menu', 'cart', 'payment', 'orders'].forEach((name) => {
+          const panel = document.getElementById(`view-${name}`);
+          if (panel) panel.classList.toggle('hidden', name !== tabName);
+          const btn = document.querySelector(`.tg-tab-btn[data-tab="${name}"]`);
+          if (btn) btn.setAttribute('aria-selected', name === tabName ? 'true' : 'false');
+        });
+        if (tabName === 'orders') {
+          loadOrders();
+        }
+        if (tabName === 'payment' && state.activeOrder) {
+          renderPaymentView();
+          maybeStartPolling();
+        }
+      }
+
+      function updateCartIndicators() {
+        const headerTotal = document.getElementById('tg-cart-header-total');
+        if (headerTotal) headerTotal.textContent = `$${state.cart.subtotal}`;
+
+        const badge = document.getElementById('nav-cart-badge');
+        if (badge) {
+          badge.textContent = String(state.cart.itemCount);
+          badge.classList.toggle('hidden', state.cart.itemCount <= 0);
+        }
+
+        const countLabel = document.getElementById('cart-item-count-label');
+        if (countLabel) {
+          countLabel.textContent = `${state.cart.itemCount} ${state.cart.itemCount === 1 ? 'item' : 'items'}`;
+        }
+      }
+
+      function getCartQty(productId) {
+        const found = state.cart.items.find((i) => Number(i.productId) === Number(productId));
+        return found ? found.quantity : 0;
+      }
+
+      function renderCategories() {
+        const container = document.getElementById('menu-categories');
+        if (!container) return;
+        const names = ['All', ...state.categories.map((c) => c.name)];
+        container.innerHTML = names
+          .map((name) => {
+            const active = state.selectedCategory === name;
+            return `<button type="button" data-category="${escapeHtml(name)}" class="shrink-0 px-3.5 py-1.5 text-[10px] uppercase tracking-[0.18em] border ${
+              active ? 'border-gold bg-gold text-[#0B0C10] font-semibold' : 'border-white/15 bg-[#12141A] text-sand-muted'
+            }">${escapeHtml(name)}</button>`;
+          })
+          .join('');
+
+        container.querySelectorAll('button[data-category]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.selectedCategory = btn.getAttribute('data-category');
+            renderCategories();
+            renderMenu();
+          });
+        });
+      }
+
+      function renderMenu() {
+        const grid = document.getElementById('menu-grid');
+        if (!grid) return;
+        const q = state.searchQuery.trim().toLowerCase();
+        const filtered = state.products.filter((p) => {
+          const catOk = state.selectedCategory === 'All' || p.category === state.selectedCategory;
+          const qOk = !q || p.name.toLowerCase().includes(q) || String(p.category || '').toLowerCase().includes(q);
+          return catOk && qOk;
+        });
+
+        if (filtered.length === 0) {
+          grid.innerHTML = '<div class="bg-[#12141A] border border-white/10 p-6 text-center text-xs text-sand-muted">No matching sushi items found.</div>';
+          return;
+        }
+
+        grid.innerHTML = filtered
+          .map((p) => {
+            const qty = getCartQty(p.id);
+            const actionHtml =
+              qty > 0
+                ? `<div class="inline-flex items-center border border-gold/60 bg-[#181A22]">
+                     <button type="button" data-dec-id="${p.id}" class="px-2.5 py-1 text-xs text-gold">−</button>
+                     <span class="px-2.5 text-xs font-semibold text-sand">${qty}</span>
+                     <button type="button" data-inc-id="${p.id}" class="px-2.5 py-1 text-xs text-gold">+</button>
+                   </div>`
+                : `<button type="button" data-add-id="${p.id}" class="px-3.5 py-1.5 border border-gold/60 text-gold text-[10px] uppercase tracking-[0.18em] hover:bg-gold hover:text-[#0B0C10]">+ Add</button>`;
+
+            return `<article class="bg-[#12141A] border border-white/10 p-3 flex items-center gap-3">
+              ${p.imageUrl ? `<img src="${escapeHtml(p.imageUrl)}" alt="${escapeHtml(p.name)}" class="w-16 h-16 object-cover border border-white/10 shrink-0" loading="lazy" />` : ''}
+              <div class="flex-1 min-w-0">
+                <span class="text-[9px] uppercase tracking-[0.2em] text-gold block">${escapeHtml(p.category || 'Atelier')}</span>
+                <h3 class="font-serif text-lg text-white leading-tight truncate">${escapeHtml(p.name)}</h3>
+                <div class="mt-2 flex items-center justify-between gap-2">
+                  <span class="text-xs font-semibold text-gold">$${Number(p.price).toFixed(2)}</span>
+                  ${actionHtml}
+                </div>
+              </div>
+            </article>`;
+          })
+          .join('');
+
+        grid.querySelectorAll('[data-add-id]').forEach((btn) => {
+          btn.addEventListener('click', () => addToCart(Number(btn.getAttribute('data-add-id'))));
+        });
+        grid.querySelectorAll('[data-inc-id]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const id = Number(btn.getAttribute('data-inc-id'));
+            setCartQuantity(id, getCartQty(id) + 1);
+          });
+        });
+        grid.querySelectorAll('[data-dec-id]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const id = Number(btn.getAttribute('data-dec-id'));
+            setCartQuantity(id, getCartQty(id) - 1);
+          });
+        });
+      }
+
+      function renderCart() {
+        updateCartIndicators();
+        const list = document.getElementById('cart-items-list');
+        const panel = document.getElementById('cart-checkout-panel');
+        const unavailableBox = document.getElementById('cart-payment-unavailable');
+        const unavailableText = document.getElementById('cart-payment-unavailable-text');
+        const checkoutBtn = document.getElementById('tg-checkout-btn');
+        const subtotalEl = document.getElementById('cart-subtotal-value');
+
+        if (unavailableBox && unavailableText) {
+          unavailableBox.classList.toggle('hidden', state.paymentAvailable);
+          unavailableText.textContent = state.paymentUnavailableReason || '';
+        }
+
+        if (!list || !panel) return;
+
+        if (state.cart.items.length === 0) {
+          list.innerHTML = '<div class="bg-[#12141A] border border-white/10 p-6 text-center text-xs text-sand-muted">Your pickup cart is empty. Add items from the Menu tab.</div>';
+          panel.classList.add('hidden');
+          return;
+        }
+
+        list.innerHTML = state.cart.items
+          .map(
+            (item) => `<div class="bg-[#12141A] border border-white/10 p-3.5 flex items-center justify-between gap-3">
+              <div class="min-w-0">
+                <p class="font-serif text-base text-white truncate">${escapeHtml(item.name)}</p>
+                <p class="text-[11px] text-sand-muted">$${Number(item.unitPrice).toFixed(2)} each · Line $${Number(item.lineTotal).toFixed(2)}</p>
+              </div>
+              <div class="flex items-center gap-2 shrink-0">
+                <div class="inline-flex items-center border border-white/15 bg-[#181A22]">
+                  <button type="button" data-cart-dec="${item.productId}" class="px-2.5 py-1 text-xs text-gold">−</button>
+                  <span class="px-2 text-xs text-sand">${item.quantity}</span>
+                  <button type="button" data-cart-inc="${item.productId}" class="px-2.5 py-1 text-xs text-gold">+</button>
+                </div>
+                <button type="button" data-cart-del="${item.productId}" aria-label="Remove item" class="text-sand-muted hover:text-crimson text-xs px-1">
+                  <i class="fa-solid fa-trash"></i>
+                </button>
+              </div>
+            </div>`
+          )
+          .join('');
+
+        list.querySelectorAll('[data-cart-inc]').forEach((b) =>
+          b.addEventListener('click', () => {
+            const id = Number(b.getAttribute('data-cart-inc'));
+            setCartQuantity(id, getCartQty(id) + 1);
+          })
+        );
+        list.querySelectorAll('[data-cart-dec]').forEach((b) =>
+          b.addEventListener('click', () => {
+            const id = Number(b.getAttribute('data-cart-dec'));
+            setCartQuantity(id, getCartQty(id) - 1);
+          })
+        );
+        list.querySelectorAll('[data-cart-del]').forEach((b) =>
+          b.addEventListener('click', () => setCartQuantity(Number(b.getAttribute('data-cart-del')), 0))
+        );
+
+        panel.classList.remove('hidden');
+        if (subtotalEl) subtotalEl.textContent = `$${state.cart.subtotal}`;
+        if (checkoutBtn) {
+          checkoutBtn.disabled = !state.paymentAvailable || state.checkoutInFlight || state.locations.length === 0;
+          checkoutBtn.textContent = state.checkoutInFlight
+            ? 'GENERATING KHQR…'
+            : state.paymentAvailable
+              ? 'Pay with ABA KHQR'
+              : 'ABA KHQR Unavailable';
+        }
+      }
+
+      function renderLocations() {
+        const select = document.getElementById('pickup-location-select');
+        if (!select) return;
+        if (state.locations.length === 0) {
+          select.innerHTML = '<option value="">No open pickup locations available</option>';
+          return;
+        }
+        const prev = select.value;
+        select.innerHTML = state.locations
+          .map((loc) => `<option value="${escapeHtml(loc.name)}">${escapeHtml(loc.name)}${loc.address ? ` — ${escapeHtml(loc.address)}` : ''}</option>`)
+          .join('');
+        if (prev && state.locations.some((l) => l.name === prev)) {
+          select.value = prev;
+        }
+      }
+
+      function stopPolling() {
+        if (state.pollTimer) {
+          clearInterval(state.pollTimer);
+          state.pollTimer = null;
+        }
+      }
+
+      function renderPaymentView() {
+        const empty = document.getElementById('payment-empty');
+        const card = document.getElementById('payment-active-card');
+        if (!empty || !card) return;
+
+        const order = state.activeOrder;
+        if (!order) {
+          empty.classList.remove('hidden');
+          card.classList.add('hidden');
+          stopPolling();
+          return;
+        }
+
+        empty.classList.add('hidden');
+        card.classList.remove('hidden');
+
+        const isPaid = Boolean(order.paid) || String(order.paymentStatus || '').toUpperCase() === 'PAID';
+        const isClosed = order.orderStatus === 'Cancelled' || order.orderStatus === 'Refunded';
+        const needsReconciliation = Boolean(order.needsReconciliation) || (isPaid && !order.releasedToKitchenAt);
+
+        const headingEl = document.getElementById('tg-payment-heading');
+        const metaEl = document.getElementById('tg-payment-meta');
+        const amountLabelEl = document.getElementById('tg-payment-amount-label');
+        const amountEl = document.getElementById('tg-payment-amount');
+        const payBadge = document.getElementById('tg-payment-status-badge');
+        const ordBadge = document.getElementById('tg-order-status-badge');
+        const iconEl = document.getElementById('tg-verify-icon');
+        const textEl = document.getElementById('tg-verify-text');
+        const controls = document.getElementById('tg-payment-controls');
+        const deepLinkBtn = document.getElementById('tg-aba-deeplink-btn');
+        const qrWrap = document.getElementById('tg-qr-wrapper');
+        const qrImg = document.getElementById('tg-qr-image');
+
+        if (metaEl) {
+          const refPart = order.payment && order.payment.tranId ? ` · Ref: ${order.payment.tranId}` : '';
+          metaEl.textContent = `Order #${order.orderId}${refPart}`;
+        }
+        if (amountEl) amountEl.textContent = `$${order.amount || (order.payment && order.payment.amount) || '0.00'}`;
+        if (payBadge) payBadge.textContent = order.paymentStatus || 'PENDING';
+        if (ordBadge) ordBadge.textContent = order.orderStatus || 'Awaiting Payment';
+
+        if (isPaid && needsReconciliation) {
+          stopPolling();
+          if (headingEl) headingEl.textContent = 'Payment Received';
+          if (amountLabelEl) amountLabelEl.textContent = 'Amount Paid (USD)';
+          if (iconEl) iconEl.className = 'fa-solid fa-circle-info text-amber-400 mt-0.5';
+          if (textEl) {
+            textEl.textContent =
+              'Payment received and recorded by ABA PayWay, but this order was cancelled and was not released to the kitchen. Do not pay again — please contact staff for reconciliation.';
+          }
+          if (controls) controls.classList.add('hidden');
+          return;
+        }
+
+        if (isPaid) {
+          stopPolling();
+          if (headingEl) headingEl.textContent = 'Payment Verified';
+          if (amountLabelEl) amountLabelEl.textContent = 'Amount Paid (USD)';
+          if (iconEl) iconEl.className = 'fa-solid fa-circle-check text-emerald-400 mt-0.5';
+          if (textEl) textEl.textContent = 'Payment verified by ABA PayWay! Your order has been released to the kitchen.';
+          if (controls) controls.classList.add('hidden');
+          return;
+        }
+
+        if (isClosed) {
+          stopPolling();
+          if (headingEl) headingEl.textContent = `Order ${order.orderStatus}`;
+          if (amountLabelEl) amountLabelEl.textContent = 'Order Total (USD)';
+          if (iconEl) iconEl.className = 'fa-solid fa-ban text-crimson mt-0.5';
+          if (textEl) textEl.textContent = `This order has been ${order.orderStatus.toLowerCase()}. Do not pay — payment is no longer accepted.`;
+          if (controls) controls.classList.add('hidden');
+          return;
+        }
+
+        if (headingEl) headingEl.textContent = 'Complete Payment';
+        if (amountLabelEl) amountLabelEl.textContent = 'Total Due (USD)';
+        if (iconEl) iconEl.className = 'fa-solid fa-spinner fa-spin text-gold mt-0.5';
+        if (textEl) textEl.textContent = order.message || 'Open ABA Mobile on this phone or scan the KHQR code with a second device.';
+        if (controls) controls.classList.remove('hidden');
+
+        const deepLink = order.payment && order.payment.abapayDeeplink ? order.payment.abapayDeeplink : null;
+        if (deepLinkBtn) {
+          if (deepLink) {
+            deepLinkBtn.href = deepLink;
+            deepLinkBtn.classList.remove('hidden');
+          } else {
+            deepLinkBtn.classList.add('hidden');
+          }
+        }
+
+        const qrImage = order.payment && order.payment.qrImage ? order.payment.qrImage : null;
+        if (qrWrap && qrImg) {
+          if (qrImage) {
+            qrImg.src = qrImage;
+            qrWrap.classList.remove('hidden');
+          } else {
+            qrWrap.classList.add('hidden');
+          }
+        }
+      }
+
+      function renderOrders() {
+        const list = document.getElementById('orders-list');
+        if (!list) return;
+        if (state.orders.length === 0) {
+          list.innerHTML = '<div class="bg-[#12141A] border border-white/10 p-6 text-center text-xs text-sand-muted">You have no orders yet.</div>';
+          return;
+        }
+
+        list.innerHTML = state.orders
+          .map((o) => {
+            const canResume = !o.paid && o.orderStatus !== 'Cancelled' && o.orderStatus !== 'Refunded';
+            const reconBadge = o.needsReconciliation
+              ? '<span class="inline-block mt-2 px-2 py-0.5 text-[10px] uppercase tracking-[0.14em] border border-amber-400/50 text-amber-300">Payment Received · Contact Staff for Reconciliation</span>'
+              : '';
+            return `<article class="bg-[#12141A] border border-white/10 p-4 space-y-2">
+              <div class="flex items-center justify-between">
+                <span class="font-mono text-xs text-sand">#${o.orderId}</span>
+                <span class="font-serif text-lg text-gold">$${escapeHtml(o.amount)}</span>
+              </div>
+              <p class="text-[11px] text-sand-muted">Pickup: ${escapeHtml(o.pickupLocation || 'Atelier')}</p>
+              <div class="flex flex-wrap gap-2 text-[10px] uppercase tracking-[0.14em]">
+                <span class="px-2 py-0.5 border border-gold/40 text-gold">Payment: ${escapeHtml(o.paymentStatus)}</span>
+                <span class="px-2 py-0.5 border border-white/15 text-sand">Preparation: ${escapeHtml(o.orderStatus)}</span>
+              </div>
+              ${reconBadge}
+              ${canResume ? `<button type="button" data-resume-order="${o.orderId}" class="mt-2 w-full py-2 border border-gold/60 text-gold text-[10px] uppercase tracking-[0.2em]">Resume KHQR Payment</button>` : ''}
+            </article>`;
+          })
+          .join('');
+
+        list.querySelectorAll('[data-resume-order]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const id = Number(btn.getAttribute('data-resume-order'));
+            const found = state.orders.find((o) => Number(o.orderId) === id);
+            if (found) {
+              state.activeOrder = found;
+              switchTab('payment');
+              verifyActiveOrder(false);
+            }
+          });
+        });
+      }
+
+      async function addToCart(productId) {
+        const res = await apiFetch('/api/tg/cart/items', {
+          method: 'POST',
+          body: JSON.stringify({ productId, quantity: 1 }),
+        });
+        if (!res.ok) {
+          showToast(res.data.error || 'Unable to add item');
+          return;
+        }
+        state.cart = res.data;
+        renderMenu();
+        renderCart();
+      }
+
+      async function setCartQuantity(productId, quantity) {
+        const res = await apiFetch(`/api/tg/cart/items/${encodeURIComponent(productId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ quantity: Math.max(0, quantity) }),
+        });
+        if (!res.ok) {
+          showToast(res.data.error || 'Unable to update cart');
+          return;
+        }
+        state.cart = res.data;
+        renderMenu();
+        renderCart();
+      }
+
+      async function handleCheckout() {
+        if (state.checkoutInFlight || !state.paymentAvailable) return;
+        const select = document.getElementById('pickup-location-select');
+        const pickupLocation = select ? select.value : '';
+        if (!pickupLocation) {
+          showToast('Please select an open pickup location.');
+          return;
+        }
+
+        state.checkoutInFlight = true;
+        renderCart();
+
+        try {
+          const idempotencyKey = computeCartIdempotencyKey(pickupLocation);
+          const res = await apiFetch('/api/tg/orders', {
+            method: 'POST',
+            body: JSON.stringify({
+              pickup_location: pickupLocation,
+              idempotency_key: idempotencyKey,
+            }),
+          });
+
+          if (!res.ok) {
+            showToast(res.data.error || 'Unable to start ABA KHQR payment.');
+            return;
+          }
+
+          state.activeOrder = {
+            orderId: res.data.orderId,
+            pickupLocation,
+            amount: (res.data.payment && res.data.payment.amount) || state.cart.subtotal,
+            currency: 'USD',
+            paymentStatus: res.data.paymentStatus || 'PENDING',
+            orderStatus: res.data.orderStatus || 'Awaiting Payment',
+            paid: String(res.data.paymentStatus || '').toUpperCase() === 'PAID',
+            releasedToKitchenAt: res.data.releasedToKitchenAt || null,
+            needsReconciliation: Boolean(res.data.needsReconciliation),
+            payment: res.data.payment || null,
+          };
+
+          const cartRes = await apiFetch('/api/tg/cart');
+          if (cartRes.ok) state.cart = cartRes.data;
+          renderMenu();
+          renderCart();
+          switchTab('payment');
+        } finally {
+          state.checkoutInFlight = false;
+          renderCart();
+        }
+      }
+
+      async function verifyActiveOrder(manual) {
+        const order = state.activeOrder;
+        if (!order || state.verifyInFlight) return;
+        if (order.paid || order.orderStatus === 'Cancelled' || order.orderStatus === 'Refunded') {
+          stopPolling();
+          return;
+        }
+        state.verifyInFlight = true;
+        try {
+          const res = await apiFetch(`/api/tg/orders/${encodeURIComponent(order.orderId)}/verify`, {
+            method: 'POST',
+          });
+          if (res.ok) {
+            state.activeOrder = {
+              ...order,
+              paid: Boolean(res.data.paid),
+              paymentStatus: res.data.paymentStatus || order.paymentStatus,
+              orderStatus: res.data.orderStatus || order.orderStatus,
+              releasedToKitchenAt: res.data.releasedToKitchenAt || null,
+              needsReconciliation: Boolean(res.data.needsReconciliation),
+              message: res.data.message || null,
+              payment: res.data.payment || order.payment,
+            };
+            renderPaymentView();
+            if (state.activeOrder.paid) {
+              loadOrders();
+            }
+          } else if (manual) {
+            showToast(res.data.error || 'Unable to check status right now.');
+          }
+        } finally {
+          state.verifyInFlight = false;
+        }
+      }
+
+      function maybeStartPolling() {
+        stopPolling();
+        const order = state.activeOrder;
+        if (!order || order.paid || order.orderStatus === 'Cancelled' || order.orderStatus === 'Refunded') {
+          return;
+        }
+        verifyActiveOrder(false);
+        state.pollTimer = setInterval(() => verifyActiveOrder(false), 4000);
+      }
+
+      async function loadOrders() {
+        const res = await apiFetch('/api/tg/orders');
+        if (res.ok) {
+          state.orders = res.data.orders || [];
+          renderOrders();
+        }
+      }
+
+      async function bootstrapApp() {
+        const loading = document.getElementById('tg-loading');
+        const authError = document.getElementById('tg-auth-error');
+        const authErrorMsg = document.getElementById('tg-auth-error-msg');
+
+        if (!state.initData) {
+          if (loading) loading.classList.add('hidden');
+          if (authError) authError.classList.remove('hidden');
+          return;
+        }
+
+        const authRes = await apiFetch('/api/tg/auth', {
+          method: 'POST',
+          body: JSON.stringify({ initData: state.initData }),
+        });
+
+        if (!authRes.ok) {
+          if (loading) loading.classList.add('hidden');
+          if (authError) authError.classList.remove('hidden');
+          if (authErrorMsg) authErrorMsg.textContent = authRes.data.error || 'Telegram verification failed.';
+          return;
+        }
+
+        state.token = authRes.data.token;
+        state.customer = authRes.data.customer;
+
+        const bootRes = await apiFetch('/api/tg/bootstrap');
+        if (!bootRes.ok) {
+          if (loading) loading.classList.add('hidden');
+          if (authError) authError.classList.remove('hidden');
+          if (authErrorMsg) authErrorMsg.textContent = bootRes.data.error || 'Unable to load storefront.';
+          return;
+        }
+
+        state.categories = bootRes.data.categories || [];
+        state.products = bootRes.data.products || [];
+        state.locations = bootRes.data.locations || [];
+        state.cart = bootRes.data.cart || state.cart;
+        state.activeOrder = bootRes.data.activeOrder || null;
+        state.paymentAvailable = Boolean(bootRes.data.paymentAvailable);
+        state.paymentUnavailableReason = bootRes.data.paymentUnavailableReason || null;
+
+        const nameEl = document.getElementById('tg-customer-name');
+        if (nameEl && state.customer) {
+          nameEl.textContent = state.customer.displayName || 'Telegram Guest';
+        }
+
+        if (loading) loading.classList.add('hidden');
+        renderCategories();
+        renderMenu();
+        renderLocations();
+        renderCart();
+        renderPaymentView();
+
+        // Automatically recover active pending order on reopen / return from ABA Mobile
+        if (state.activeOrder) {
+          switchTab('payment');
+        } else {
+          switchTab('menu');
+        }
+      }
+
+      // Wire UI events
+      document.querySelectorAll('.tg-tab-btn').forEach((btn) => {
+        btn.addEventListener('click', () => switchTab(btn.getAttribute('data-tab')));
+      });
+      document.querySelectorAll('[data-goto-tab]').forEach((btn) => {
+        btn.addEventListener('click', () => switchTab(btn.getAttribute('data-goto-tab')));
+      });
+
+      const searchInput = document.getElementById('menu-search');
+      if (searchInput) {
+        searchInput.addEventListener('input', (e) => {
+          state.searchQuery = e.target.value || '';
+          renderMenu();
+        });
+      }
+
+      const checkoutBtn = document.getElementById('tg-checkout-btn');
+      if (checkoutBtn) checkoutBtn.addEventListener('click', handleCheckout);
+
+      const verifyBtn = document.getElementById('tg-verify-btn');
+      if (verifyBtn) verifyBtn.addEventListener('click', () => verifyActiveOrder(true));
+
+      const refreshOrdersBtn = document.getElementById('orders-refresh-btn');
+      if (refreshOrdersBtn) refreshOrdersBtn.addEventListener('click', loadOrders);
+
+      const abaDeepLinkBtn = document.getElementById('tg-aba-deeplink-btn');
+      if (abaDeepLinkBtn) {
+        abaDeepLinkBtn.addEventListener('click', (e) => {
+          const href = abaDeepLinkBtn.getAttribute('href');
+          if (!href || href === '#') {
+            e.preventDefault();
+            return;
+          }
+          if (tg && typeof tg.openLink === 'function') {
+            e.preventDefault();
+            tg.openLink(href);
+          }
+        });
+      }
+
+      // Recover and re-verify payment immediately when returning from ABA Mobile app
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && state.activeOrder && !state.activeOrder.paid) {
+          verifyActiveOrder(false);
+        }
+      });
+      window.addEventListener('focus', () => {
+        if (state.activeOrder && !state.activeOrder.paid) {
+          verifyActiveOrder(false);
+        }
+      });
+
+      bootstrapApp();
+    })();
+  </script>
+</body>
+</html>

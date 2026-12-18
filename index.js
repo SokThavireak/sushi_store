@@ -29,6 +29,21 @@ import {
   handleAbaCallback,
 } from "./controllers/paymentController.js";
 import { processStaffCheckout } from "./controllers/orderController.js";
+import {
+  renderTelegramMiniApp,
+  handleTelegramWebhook,
+  authenticateTelegramCustomer,
+  authenticateTelegramSession,
+  getTelegramBootstrap,
+  getTelegramCart,
+  addTelegramCartItem,
+  updateTelegramCartItem,
+  removeTelegramCartItem,
+  createTelegramOrder,
+  listTelegramOrders,
+  getTelegramOrderStatus,
+  verifyTelegramOrderPayment,
+} from "./controllers/telegramController.js";
 
 env.config();
 
@@ -126,6 +141,20 @@ app.post("/payment/confirm/:id", checkAuthenticated, paymentRateLimiter, rejectD
 app.get("/api/payments/orders/:id/status", checkAuthenticated, getOrderPaymentStatus);
 app.post("/api/payments/orders/:id/verify", checkAuthenticated, paymentRateLimiter, verifyOrderPayment);
 app.post("/api/payments/aba/callback", paymentRateLimiter, handleAbaCallback);
+
+// TELEGRAM MINI APP & BOT ROUTES (SUSHI-TG-001)
+app.get("/tg", renderTelegramMiniApp);
+app.post("/api/telegram/webhook", handleTelegramWebhook);
+app.post("/api/tg/auth", authenticateTelegramSession);
+app.get("/api/tg/bootstrap", authenticateTelegramCustomer, getTelegramBootstrap);
+app.get("/api/tg/cart", authenticateTelegramCustomer, getTelegramCart);
+app.post("/api/tg/cart/items", authenticateTelegramCustomer, addTelegramCartItem);
+app.patch("/api/tg/cart/items/:productId", authenticateTelegramCustomer, updateTelegramCartItem);
+app.delete("/api/tg/cart/items/:productId", authenticateTelegramCustomer, removeTelegramCartItem);
+app.post("/api/tg/orders", authenticateTelegramCustomer, paymentRateLimiter, createTelegramOrder);
+app.get("/api/tg/orders", authenticateTelegramCustomer, listTelegramOrders);
+app.get("/api/tg/orders/:id/status", authenticateTelegramCustomer, getTelegramOrderStatus);
+app.post("/api/tg/orders/:id/verify", authenticateTelegramCustomer, paymentRateLimiter, verifyTelegramOrderPayment);
 
 // Register Routers
 

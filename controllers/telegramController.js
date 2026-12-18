@@ -1,0 +1,691 @@
+import crypto from "crypto";
+import { getAbaConfig } from "../services/abaPayment.js";
+import {
+  ONLINE_PAYMENT_METHOD,
+  createOrderFromCart,
+  isOrderEligibleForKitchenRelease,
+  isOrderPaidNeedingReconciliation,
+  isOrderPaymentSettled,
+  serializePaymentForClient,
+  verifyOnlineOrderPayment,
+} from "../services/paymentWorkflow.js";
+import {
+  getTelegramConfig,
+  handleTelegramUpdate,
+  resolveTelegramCustomer,
+  signTelegramSessionToken,
+  validateTelegramInitData,
+  verifyTelegramSessionToken,
+} from "../services/telegramService.js";
+
+const MAX_ITEM_QUANTITY = 99;
+
+function getPaymentAvailability(pool, env) {
+  if (!pool || pool.isMock || env.DEMO_MODE === "true") {
+    return {
+      paymentAvailable: false,
+      paymentUnavailableReason:
+        "ABA PayWay KHQR checkout requires durable storage and is currently unavailable. You can still browse the menu and edit your cart.",
+    };
+  }
+  const abaConfig = getAbaConfig(env);
+  if (!abaConfig.isConfigured) {
+    return {
+      paymentAvailable: false,
+      paymentUnavailableReason:
+        "ABA PayWay KHQR payment is currently unavailable. You can continue browsing the menu and saving items in your cart.",
+    };
+  }
+  return {
+    paymentAvailable: true,
+    paymentUnavailableReason: null,
+  };
+}
+
+function sanitizePaymentForOrder(order, rawTx) {
+  if (!rawTx) return null;
+  const serialized = serializePaymentForClient(rawTx);
+  if (isOrderPaymentSettled(order) || !isOrderEligibleForKitchenRelease(order)) {
+    return {
+      ...serialized,
+      qrImage: null,
+      qrString: null,
+      abapayDeeplink: null,
+    };
+  }
+  return serialized;
+}
+
+async function loadCustomerCart(pool, userId) {
+  const res = await pool.query(
+    `SELECT c.id AS cart_id, c.product_id, c.quantity, p.name, p.category, p.price, p.image_url
+     FROM cart c
+     JOIN products p ON c.product_id = p.id
+     WHERE c.user_id = $1
+     ORDER BY c.id ASC`,
+    [userId]
+  );
+
+  const items = res.rows.map((row) => {
+    const unitPrice = Number(row.price);
+    const quantity = Number(row.quantity);
+    return {
+      cartId: row.cart_id,
+      productId: row.product_id,
+      name: row.name,
+      category: row.category,
+      imageUrl: row.image_url || null,
+      unitPrice: Number(unitPrice.toFixed(2)),
+      quantity,
+      lineTotal: Number((unitPrice * quantity).toFixed(2)),
+    };
+  });
+
+  const subtotal = Number(
+    items.reduce((sum, item) => sum + item.lineTotal, 0).toFixed(2)
+  );
+  const itemCount = items.reduce((sum, item) => sum + item.quantity, 0);
+
+  return {
+    items,
+    itemCount,
+    subtotal: subtotal.toFixed(2),
+    currency: "USD",
+  };
+}
+
+async function loadActiveOnlineOrder(pool, userId) {
+  if (!pool || pool.isMock) return null;
+  try {
+    const orderRes = await pool.query(
+      `SELECT *
+       FROM orders
+       WHERE user_id = $1
+         AND order_channel = 'online'
+         AND payment_status = 'PENDING'
+         AND status NOT IN ('Cancelled', 'Refunded')
+       ORDER BY id DESC
+       LIMIT 1`,
+      [userId]
+    );
+    if (orderRes.rows.length === 0) return null;
+    const order = orderRes.rows[0];
+    const txRes = await pool.query(
+      "SELECT * FROM payment_transactions WHERE order_id = $1 ORDER BY id DESC LIMIT 1",
+      [order.id]
+    );
+    const tx = txRes.rows[0] || null;
+    return {
+      orderId: order.id,
+      orderChannel: order.order_channel || "online",
+      pickupLocation: order.pickup_location,
+      amount: Number(order.total_price).toFixed(2),
+      currency: order.currency || "USD",
+      paymentMethod: order.payment_method || ONLINE_PAYMENT_METHOD,
+      paymentStatus: order.payment_status || "PENDING",
+      orderStatus: order.status,
+      paid: isOrderPaymentSettled(order),
+      releasedToKitchenAt: order.released_to_kitchen_at || null,
+      needsReconciliation: isOrderPaidNeedingReconciliation(order),
+      createdAt: order.created_at || null,
+      payment: sanitizePaymentForOrder(order, tx),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * GET /tg
+ * Render the mobile-first Murakami Telegram Mini App shell.
+ */
+export const renderTelegramMiniApp = (req, res) => {
+  return res.render("telegram/app", {
+    title: "Murakami Sushi · Telegram Ordering",
+    layout: false,
+  });
+};
+
+/**
+ * POST /api/telegram/webhook
+ * Telegram Bot webhook handler for /start in private chats.
+ */
+export const handleTelegramWebhook = async (req, res) => {
+  try {
+    const env = req.env || process.env;
+    const cfg = getTelegramConfig(env);
+
+    if (cfg.webhookSecret) {
+      const provided = String(req.headers["x-telegram-bot-api-secret-token"] || "");
+      const providedBuf = Buffer.from(provided, "utf8");
+      const expectedBuf = Buffer.from(cfg.webhookSecret, "utf8");
+      if (
+        providedBuf.length !== expectedBuf.length ||
+        !crypto.timingSafeEqual(providedBuf, expectedBuf)
+      ) {
+        return res.status(401).json({ ok: false, error: "Invalid webhook secret token" });
+      }
+    }
+
+    const result = await handleTelegramUpdate({
+      update: req.body,
+      env,
+      ...(req.fetchImpl ? { fetchImpl: req.fetchImpl } : {}),
+    });
+
+    if (result.statusCode && result.statusCode >= 400) {
+      return res.status(result.statusCode).json({ ok: false, error: result.error });
+    }
+
+    return res.status(200).json({ ok: true, ...result });
+  } catch (err) {
+    console.error("[TELEGRAM_WEBHOOK_ERROR]", err.message);
+    return res.status(500).json({ ok: false, error: "Webhook processing failed" });
+  }
+};
+
+/**
+ * Authenticate Telegram Mini App requests via validated initData or signed bearer token.
+ * Strictly maps numeric Telegram user ID to a customer ('user') account.
+ */
+export const authenticateTelegramCustomer = async (req, res, next) => {
+  try {
+    const env = req.env || process.env;
+    const cfg = getTelegramConfig(env);
+    if (!cfg.isConfigured) {
+      return res.status(503).json({
+        error: "Telegram Mini App authentication is not configured on the server.",
+        code: "TELEGRAM_NOT_CONFIGURED",
+      });
+    }
+
+    const pool = req.pool;
+    const initDataHeader = String(req.headers["x-telegram-init-data"] || "").trim();
+    const authHeader = String(req.headers.authorization || "").trim();
+
+    if (initDataHeader) {
+      const validation = validateTelegramInitData(initDataHeader, {
+        botToken: cfg.botToken,
+        maxAgeSeconds: cfg.maxAgeSeconds,
+        ...(typeof req.nowSeconds === "number" ? { nowSeconds: req.nowSeconds } : {}),
+      });
+      if (!validation.valid) {
+        return res.status(401).json({ error: validation.error, code: validation.code });
+      }
+      const resolved = await resolveTelegramCustomer({
+        pool,
+        telegramUser: validation.telegramUser,
+      });
+      if (!resolved.ok) {
+        return res.status(resolved.statusCode).json({
+          error: resolved.error,
+          ...(resolved.code ? { code: resolved.code } : {}),
+        });
+      }
+      req.tgUser = resolved.customer;
+      return next();
+    }
+
+    if (authHeader.toLowerCase().startsWith("bearer ")) {
+      const token = authHeader.slice(7).trim();
+      const verified = verifyTelegramSessionToken(token, {
+        secret: cfg.sessionSecret,
+        ...(typeof req.nowSeconds === "number" ? { nowSeconds: req.nowSeconds } : {}),
+      });
+      if (!verified.valid) {
+        return res.status(401).json({ error: verified.error, code: "INVALID_SESSION_TOKEN" });
+      }
+
+      const userRes = await pool.query(
+        "SELECT id, email, role, telegram_user_id, telegram_username, telegram_display_name FROM users WHERE id = $1 AND telegram_user_id = $2 LIMIT 1",
+        [verified.userId, verified.telegramUserId]
+      );
+      if (userRes.rows.length === 0) {
+        return res.status(401).json({ error: "Telegram customer account not found." });
+      }
+      const user = userRes.rows[0];
+      if (String(user.role || "").toLowerCase() !== "user") {
+        return res.status(403).json({
+          error: "Telegram Mini App access is restricted to customer accounts.",
+          code: "STAFF_ROLE_FORBIDDEN",
+        });
+      }
+
+      req.tgUser = {
+        id: user.id,
+        email: user.email,
+        role: "user",
+        telegramUserId: Number(user.telegram_user_id),
+        username: user.telegram_username || null,
+        displayName: user.telegram_display_name || `Guest ${user.telegram_user_id}`,
+      };
+      return next();
+    }
+
+    return res.status(401).json({
+      error: "Telegram authentication required. Open this Mini App from Telegram.",
+      code: "MISSING_TELEGRAM_AUTH",
+    });
+  } catch (err) {
+    console.error("[TELEGRAM_AUTH_ERROR]", err.message);
+    return res.status(500).json({ error: "Authentication error" });
+  }
+};
+
+/**
+ * POST /api/tg/auth
+ * Validate Telegram initData, upsert customer by numeric Telegram ID, return signed token.
+ */
+export const authenticateTelegramSession = async (req, res) => {
+  try {
+    const env = req.env || process.env;
+    const cfg = getTelegramConfig(env);
+    if (!cfg.isConfigured) {
+      return res.status(503).json({
+        error: "Telegram Mini App authentication is not configured on the server.",
+        code: "TELEGRAM_NOT_CONFIGURED",
+      });
+    }
+
+    const rawInitData = String(
+      req.body?.initData || req.headers["x-telegram-init-data"] || ""
+    ).trim();
+    const validation = validateTelegramInitData(rawInitData, {
+      botToken: cfg.botToken,
+      maxAgeSeconds: cfg.maxAgeSeconds,
+      ...(typeof req.nowSeconds === "number" ? { nowSeconds: req.nowSeconds } : {}),
+    });
+
+    if (!validation.valid) {
+      return res.status(401).json({ error: validation.error, code: validation.code });
+    }
+
+    const resolved = await resolveTelegramCustomer({
+      pool: req.pool,
+      telegramUser: validation.telegramUser,
+    });
+    if (!resolved.ok) {
+      return res.status(resolved.statusCode).json({
+        error: resolved.error,
+        ...(resolved.code ? { code: resolved.code } : {}),
+      });
+    }
+
+    const token = signTelegramSessionToken(
+      {
+        userId: resolved.customer.id,
+        telegramUserId: resolved.customer.telegramUserId,
+        ttlSeconds: cfg.maxAgeSeconds,
+      },
+      {
+        secret: cfg.sessionSecret,
+        ...(typeof req.nowSeconds === "number" ? { nowSeconds: req.nowSeconds } : {}),
+      }
+    );
+
+    const availability = getPaymentAvailability(req.pool, env);
+
+    return res.status(200).json({
+      authenticated: true,
+      token,
+      customer: resolved.customer,
+      ...availability,
+    });
+  } catch (err) {
+    console.error("[TELEGRAM_AUTH_ENDPOINT_ERROR]", err.message);
+    return res.status(500).json({ error: "Unable to authenticate Telegram session." });
+  }
+};
+
+/**
+ * GET /api/tg/bootstrap
+ * Load catalog, open pickup locations, persisted cart, active pending order, and payment status.
+ */
+export const getTelegramBootstrap = async (req, res) => {
+  try {
+    const pool = req.pool;
+    const env = req.env || process.env;
+
+    const [productsRes, categoriesRes, locationsRes, cart, activeOrder] = await Promise.all([
+      pool.query("SELECT id, name, category, price, image_url, is_best_seller FROM products ORDER BY id ASC"),
+      pool.query("SELECT id, name FROM categories ORDER BY id ASC"),
+      pool.query("SELECT id, name, address, status FROM locations WHERE status = 'Open' ORDER BY id ASC"),
+      loadCustomerCart(pool, req.tgUser.id),
+      loadActiveOnlineOrder(pool, req.tgUser.id),
+    ]);
+
+    const availability = getPaymentAvailability(pool, env);
+
+    return res.status(200).json({
+      customer: req.tgUser,
+      categories: categoriesRes.rows,
+      products: productsRes.rows.map((p) => ({
+        id: p.id,
+        name: p.name,
+        category: p.category,
+        price: Number(Number(p.price).toFixed(2)),
+        imageUrl: p.image_url || null,
+        isBestSeller: Boolean(p.is_best_seller),
+      })),
+      locations: locationsRes.rows,
+      cart,
+      activeOrder,
+      ...availability,
+    });
+  } catch (err) {
+    console.error("[TELEGRAM_BOOTSTRAP_ERROR]", err.message);
+    return res.status(500).json({ error: "Unable to load Telegram storefront." });
+  }
+};
+
+/**
+ * GET /api/tg/cart
+ */
+export const getTelegramCart = async (req, res) => {
+  try {
+    const cart = await loadCustomerCart(req.pool, req.tgUser.id);
+    return res.status(200).json(cart);
+  } catch (err) {
+    console.error("[TELEGRAM_GET_CART_ERROR]", err.message);
+    return res.status(500).json({ error: "Unable to load cart." });
+  }
+};
+
+/**
+ * POST /api/tg/cart/items
+ * Server-validated add/increment item to the authenticated customer's persisted cart.
+ */
+export const addTelegramCartItem = async (req, res) => {
+  try {
+    const pool = req.pool;
+    const productId = Number(req.body?.productId);
+    const rawQty = req.body?.quantity === undefined ? 1 : Number(req.body.quantity);
+
+    if (!Number.isInteger(productId) || productId <= 0) {
+      return res.status(400).json({ error: "Invalid productId." });
+    }
+    if (!Number.isInteger(rawQty) || rawQty < 1 || rawQty > MAX_ITEM_QUANTITY) {
+      return res.status(400).json({ error: `Quantity must be an integer between 1 and ${MAX_ITEM_QUANTITY}.` });
+    }
+
+    const prodRes = await pool.query("SELECT id, name, price FROM products WHERE id = $1 LIMIT 1", [productId]);
+    if (prodRes.rows.length === 0) {
+      return res.status(404).json({ error: "Selected menu item is unavailable." });
+    }
+
+    const existing = await pool.query(
+      "SELECT id, quantity FROM cart WHERE user_id = $1 AND product_id = $2 LIMIT 1",
+      [req.tgUser.id, productId]
+    );
+
+    if (existing.rows.length > 0) {
+      const nextQty = Math.min(MAX_ITEM_QUANTITY, Number(existing.rows[0].quantity) + rawQty);
+      await pool.query(
+        "UPDATE cart SET quantity = $1 WHERE id = $2 AND user_id = $3",
+        [nextQty, existing.rows[0].id, req.tgUser.id]
+      );
+    } else {
+      await pool.query(
+        "INSERT INTO cart (user_id, product_id, quantity) VALUES ($1, $2, $3)",
+        [req.tgUser.id, productId, rawQty]
+      );
+    }
+
+    const cart = await loadCustomerCart(pool, req.tgUser.id);
+    return res.status(200).json(cart);
+  } catch (err) {
+    console.error("[TELEGRAM_ADD_CART_ERROR]", err.message);
+    return res.status(500).json({ error: "Unable to update cart." });
+  }
+};
+
+/**
+ * PATCH /api/tg/cart/items/:productId
+ * Set exact quantity (0 removes item) for the authenticated customer's persisted cart.
+ */
+export const updateTelegramCartItem = async (req, res) => {
+  try {
+    const pool = req.pool;
+    const productId = Number(req.params.productId);
+    const quantity = Number(req.body?.quantity);
+
+    if (!Number.isInteger(productId) || productId <= 0) {
+      return res.status(400).json({ error: "Invalid productId." });
+    }
+    if (!Number.isInteger(quantity) || quantity < 0 || quantity > MAX_ITEM_QUANTITY) {
+      return res.status(400).json({ error: `Quantity must be an integer between 0 and ${MAX_ITEM_QUANTITY}.` });
+    }
+
+    if (quantity === 0) {
+      await pool.query("DELETE FROM cart WHERE user_id = $1 AND product_id = $2", [
+        req.tgUser.id,
+        productId,
+      ]);
+    } else {
+      const prodRes = await pool.query("SELECT id FROM products WHERE id = $1 LIMIT 1", [productId]);
+      if (prodRes.rows.length === 0) {
+        return res.status(404).json({ error: "Selected menu item is unavailable." });
+      }
+      const updated = await pool.query(
+        "UPDATE cart SET quantity = $1 WHERE user_id = $2 AND product_id = $3 RETURNING id",
+        [quantity, req.tgUser.id, productId]
+      );
+      if (updated.rows.length === 0) {
+        await pool.query(
+          "INSERT INTO cart (user_id, product_id, quantity) VALUES ($1, $2, $3)",
+          [req.tgUser.id, productId, quantity]
+        );
+      }
+    }
+
+    const cart = await loadCustomerCart(pool, req.tgUser.id);
+    return res.status(200).json(cart);
+  } catch (err) {
+    console.error("[TELEGRAM_UPDATE_CART_ERROR]", err.message);
+    return res.status(500).json({ error: "Unable to update cart item." });
+  }
+};
+
+/**
+ * DELETE /api/tg/cart/items/:productId
+ */
+export const removeTelegramCartItem = async (req, res) => {
+  try {
+    const productId = Number(req.params.productId);
+    if (!Number.isInteger(productId) || productId <= 0) {
+      return res.status(400).json({ error: "Invalid productId." });
+    }
+    await req.pool.query("DELETE FROM cart WHERE user_id = $1 AND product_id = $2", [
+      req.tgUser.id,
+      productId,
+    ]);
+    const cart = await loadCustomerCart(req.pool, req.tgUser.id);
+    return res.status(200).json(cart);
+  } catch (err) {
+    console.error("[TELEGRAM_DELETE_CART_ERROR]", err.message);
+    return res.status(500).json({ error: "Unable to remove cart item." });
+  }
+};
+
+/**
+ * POST /api/tg/orders
+ * Server-validated pickup checkout reusing the reviewed ABA PayWay KHQR workflow.
+ */
+export const createTelegramOrder = async (req, res) => {
+  try {
+    const pool = req.pool;
+    const env = req.env || process.env;
+    const pickupLocation = String(req.body?.pickup_location || req.body?.pickupLocation || "").trim();
+    const idempotencyKey = String(req.body?.idempotency_key || req.body?.idempotencyKey || "").trim();
+
+    if (!pickupLocation) {
+      return res.status(400).json({ error: "Please select an open pickup location." });
+    }
+
+    // Validate pickup location against existing Open locations on the server
+    const locRes = await pool.query(
+      "SELECT id, name, status FROM locations WHERE name = $1 AND status = 'Open' LIMIT 1",
+      [pickupLocation]
+    );
+    if (locRes.rows.length === 0) {
+      return res.status(400).json({
+        error: "Selected pickup location is invalid or currently closed.",
+        code: "INVALID_PICKUP_LOCATION",
+      });
+    }
+
+    // Reuse the reviewed ABA KHQR online order creation workflow
+    const result = await createOrderFromCart({
+      pool,
+      user: req.tgUser,
+      body: {
+        pickup_location: locRes.rows[0].name,
+        payment_method: ONLINE_PAYMENT_METHOD,
+        idempotency_key: idempotencyKey || undefined,
+      },
+      ip: req.ip,
+      env,
+      ...(req.abaClient ? { abaClient: req.abaClient } : {}),
+      ...(req.auditLogger ? { auditLogger: req.auditLogger } : {}),
+    });
+
+    return res.status(result.statusCode).json(result.payload);
+  } catch (err) {
+    console.error("[TELEGRAM_CREATE_ORDER_ERROR]", err.message);
+    return res.status(500).json({ error: "Unable to create Telegram order." });
+  }
+};
+
+/**
+ * GET /api/tg/orders
+ * List orders belonging strictly to the authenticated Telegram customer.
+ */
+export const listTelegramOrders = async (req, res) => {
+  try {
+    const pool = req.pool;
+    const ordersRes = await pool.query(
+      "SELECT * FROM orders WHERE user_id = $1 ORDER BY created_at DESC, id DESC",
+      [req.tgUser.id]
+    );
+
+    const orders = [];
+    for (const order of ordersRes.rows) {
+      let tx = null;
+      if (!pool.isMock) {
+        try {
+          const txRes = await pool.query(
+            "SELECT * FROM payment_transactions WHERE order_id = $1 ORDER BY id DESC LIMIT 1",
+            [order.id]
+          );
+          tx = txRes.rows[0] || null;
+        } catch {
+          tx = null;
+        }
+      }
+      orders.push({
+        orderId: order.id,
+        pickupLocation: order.pickup_location,
+        amount: Number(order.total_price).toFixed(2),
+        currency: order.currency || "USD",
+        paymentMethod: order.payment_method,
+        paymentStatus: order.payment_status || "UNPAID",
+        orderStatus: order.status,
+        paid: isOrderPaymentSettled(order),
+        releasedToKitchenAt: order.released_to_kitchen_at || null,
+        needsReconciliation: isOrderPaidNeedingReconciliation(order),
+        createdAt: order.created_at || null,
+        payment: sanitizePaymentForOrder(order, tx),
+      });
+    }
+
+    return res.status(200).json({ orders });
+  } catch (err) {
+    console.error("[TELEGRAM_LIST_ORDERS_ERROR]", err.message);
+    return res.status(500).json({ error: "Unable to load orders." });
+  }
+};
+
+/**
+ * GET /api/tg/orders/:id/status
+ * Authenticated owner-only order & payment status snapshot (used on return from ABA Mobile).
+ */
+export const getTelegramOrderStatus = async (req, res) => {
+  try {
+    const pool = req.pool;
+    const orderId = req.params.id;
+
+    const orderRes = await pool.query("SELECT * FROM orders WHERE id = $1", [orderId]);
+    if (orderRes.rows.length === 0) {
+      return res.status(404).json({ error: "Order not found" });
+    }
+
+    const order = orderRes.rows[0];
+    if (String(order.user_id) !== String(req.tgUser.id)) {
+      return res.status(403).json({ error: "Access Denied: You do not own this order." });
+    }
+
+    let tx = null;
+    if (!pool.isMock) {
+      const txRes = await pool.query(
+        "SELECT * FROM payment_transactions WHERE order_id = $1 ORDER BY id DESC LIMIT 1",
+        [order.id]
+      );
+      tx = txRes.rows[0] || null;
+    }
+
+    return res.status(200).json({
+      orderId: order.id,
+      orderChannel: order.order_channel || "online",
+      pickupLocation: order.pickup_location,
+      paymentMethod: order.payment_method,
+      paymentStatus: order.payment_status || "UNPAID",
+      orderStatus: order.status,
+      amount: Number(order.total_price).toFixed(2),
+      currency: order.currency || "USD",
+      paid: isOrderPaymentSettled(order),
+      releasedToKitchenAt: order.released_to_kitchen_at || null,
+      needsReconciliation: isOrderPaidNeedingReconciliation(order),
+      payment: sanitizePaymentForOrder(order, tx),
+    });
+  } catch (err) {
+    console.error("[TELEGRAM_ORDER_STATUS_ERROR]", err.message);
+    return res.status(500).json({ error: "Unable to load order status." });
+  }
+};
+
+/**
+ * POST /api/tg/orders/:id/verify
+ * Authenticated owner-only server-side ABA PayWay verification reusing verifyOnlineOrderPayment.
+ */
+export const verifyTelegramOrderPayment = async (req, res) => {
+  try {
+    const pool = req.pool;
+    const env = req.env || process.env;
+    const orderId = req.params.id;
+
+    const orderRes = await pool.query("SELECT * FROM orders WHERE id = $1", [orderId]);
+    if (orderRes.rows.length === 0) {
+      return res.status(404).json({ error: "Order not found" });
+    }
+
+    const order = orderRes.rows[0];
+    if (String(order.user_id) !== String(req.tgUser.id)) {
+      return res.status(403).json({ error: "Access Denied: You do not own this order." });
+    }
+
+    const result = await verifyOnlineOrderPayment({
+      pool,
+      orderId: order.id,
+      actor: req.tgUser,
+      ip: req.ip,
+      env,
+      ...(req.abaClient ? { abaClient: req.abaClient } : {}),
+      ...(req.auditLogger ? { auditLogger: req.auditLogger } : {}),
+    });
+
+    return res.status(result.statusCode).json(result.payload);
+  } catch (err) {
+    console.error("[TELEGRAM_VERIFY_ORDER_ERROR]", err.message);
+    return res.status(500).json({ error: "Unable to verify payment." });
+  }
+};
