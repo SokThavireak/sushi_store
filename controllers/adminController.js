@@ -46,6 +46,14 @@ import {
   recordWasteOrAdjustment,
   saveMenuItemRecipe,
 } from "../services/stockLedger.js";
+import {
+  SHIFT_POLICY,
+  closeCashierShift,
+  fetchBranchShiftSummaries,
+  getShiftClosingReport,
+  openCashierShift,
+  recordShiftCashMovement,
+} from "../services/shiftWorkflow.js";
 
 const app = express.Router();
 const saltRounds = 10;
@@ -347,6 +355,80 @@ app.get("/api/admin/stock-ledger/balances", checkAuthenticated, checkRole(["mana
           : locs.rows.map((l) => l.name);
     const balances = await getBranchReconciledStockBalances(db, { branchNames });
     res.json({ balances });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// SUSHI-OPS-005: Branch cashier shift opening, cash movements, closing, and reconciliation
+app.get("/api/admin/shifts", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "cashier"]), async (req, res) => {
+  try {
+    const db = req.pool || pool;
+    const data = await fetchBranchShiftSummaries(db, req.query, req.user);
+    res.json({ ...data, policy: SHIFT_POLICY });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post("/api/admin/shifts/open", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "cashier"]), async (req, res) => {
+  try {
+    const db = req.pool || pool;
+    const result = await openCashierShift({
+      pool: db,
+      branchName: req.body.branch_name || req.body.branch,
+      drawerId: req.body.drawer_id,
+      openingFloat: req.body.opening_float,
+      currency: req.body.currency,
+      actor: req.user,
+      ip: req.ip,
+    });
+    if (!result.ok) return res.status(result.statusCode).json({ error: result.error, ...(result.code ? { code: result.code } : {}) });
+    res.status(result.statusCode).json({ success: true, ...result });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post("/api/admin/shifts/:id/movements", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "cashier"]), async (req, res) => {
+  try {
+    const db = req.pool || pool;
+    const result = await recordShiftCashMovement({
+      pool: db,
+      shiftId: req.params.id,
+      movementType: req.body.movement_type,
+      amount: req.body.amount,
+      currency: req.body.currency,
+      reason: req.body.reason,
+      actor: req.user,
+      idempotencyKey: req.body.idempotency_key || req.headers["x-idempotency-key"] || null,
+      ip: req.ip,
+    });
+    if (!result.ok) return res.status(result.statusCode).json({ error: result.error, ...(result.code ? { code: result.code } : {}) });
+    res.status(result.statusCode).json({ success: true, ...result });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post("/api/admin/shifts/:id/close", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "cashier"]), async (req, res) => {
+  try {
+    const db = req.pool || pool;
+    const result = await closeCashierShift({
+      pool: db,
+      shiftId: req.params.id,
+      countedCash: req.body.counted_cash,
+      varianceExplanation: req.body.variance_explanation,
+      actor: req.user,
+      ip: req.ip,
+    });
+    if (!result.ok) return res.status(result.statusCode).json({ error: result.error, ...(result.code ? { code: result.code } : {}) });
+    res.status(result.statusCode).json({ success: true, ...result });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.get("/api/admin/shifts/:id/report", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "cashier"]), async (req, res) => {
+  try {
+    const db = req.pool || pool;
+    const result = await getShiftClosingReport({
+      pool: db,
+      shiftId: req.params.id,
+      actor: req.user,
+    });
+    if (!result.ok) return res.status(result.statusCode).json({ error: result.error, ...(result.code ? { code: result.code } : {}) });
+    res.status(result.statusCode).json({ success: true, ...result });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
