@@ -1,10 +1,14 @@
+<%
+  const authMode = (typeof initialMode !== 'undefined' && initialMode === 'register') ? 'register' : 'login';
+  const isRegister = authMode === 'register';
+%>
 <!DOCTYPE html>
 <html lang="en" class="dark">
 
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Member Portal · Murakami Atelier</title>
+    <title><%= isRegister ? 'Create Account · Murakami Atelier' : 'Member Sign In · Murakami Atelier' %></title>
 
     <!-- Google Fonts: Cormorant Garamond & Cinzel & Plus Jakarta Sans -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -50,183 +54,338 @@
     </script>
 
     <style>
+      :root {
+        --auth-ease: cubic-bezier(0.22, 1, 0.36, 1);
+      }
+
       body {
         background-color: #0B0C10;
         color: #F5F5F0;
         font-family: "Plus Jakarta Sans", sans-serif;
       }
 
-      /* Container Slide Transitions */
+      /* Accessible keyboard focus ring */
+      a:focus-visible,
+      button:focus-visible,
+      input:focus-visible,
+      [tabindex="-1"]:focus-visible {
+        outline: 2px solid #C5A880;
+        outline-offset: 2px;
+      }
+
+      /* Page shell for Return to Atelier exit fade (140ms) */
+      .auth-shell {
+        width: 100%;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        transition: opacity 140ms var(--auth-ease);
+      }
+
+      body.auth-page-exiting .auth-shell,
+      body.auth-page-exiting .auth-return-link {
+        opacity: 0;
+      }
+
+      .auth-return-link {
+        transition: color 180ms ease, opacity 140ms var(--auth-ease);
+      }
+
+      /* Two-panel steady card frame */
       .auth-card-wrap {
         position: relative;
         overflow: hidden;
         width: 860px;
         max-width: 100%;
         min-height: 560px;
+        display: grid;
+        grid-template-columns: 1fr 1fr;
       }
 
-      .form-container {
+      /* Center gold divider drawn downward from top origin */
+      .auth-divider {
         position: absolute;
         top: 0;
-        height: 100%;
-        transition: all 0.7s cubic-bezier(0.16, 1, 0.3, 1);
-      }
-
-      .sign-in-container {
-        left: 0;
-        width: 50%;
-        z-index: 2;
-      }
-
-      .sign-up-container {
-        left: 0;
-        width: 50%;
-        opacity: 0;
-        z-index: 1;
-      }
-
-      .auth-card-wrap.right-panel-active .sign-in-container {
-        transform: translateX(100%);
-      }
-
-      .auth-card-wrap.right-panel-active .sign-up-container {
-        transform: translateX(100%);
-        opacity: 1;
-        z-index: 5;
-        animation: show 0.6s;
-      }
-
-      @keyframes show {
-        0%, 49.99% { opacity: 0; z-index: 1; }
-        50%, 100% { opacity: 1; z-index: 5; }
-      }
-
-      .overlay-container {
-        position: absolute;
-        top: 0;
+        bottom: 0;
         left: 50%;
-        width: 50%;
-        height: 100%;
-        overflow: hidden;
-        transition: transform 0.7s cubic-bezier(0.16, 1, 0.3, 1);
-        z-index: 100;
+        width: 1px;
+        transform: translateX(-0.5px) scaleY(1);
+        transform-origin: top center;
+        background: linear-gradient(
+          to bottom,
+          rgba(197, 168, 128, 0.08) 0%,
+          rgba(197, 168, 128, 0.5) 18%,
+          rgba(197, 168, 128, 0.5) 82%,
+          rgba(197, 168, 128, 0.08) 100%
+        );
+        z-index: 30;
+        pointer-events: none;
+        animation: authDividerDraw 320ms var(--auth-ease) 40ms both;
       }
 
-      .auth-card-wrap.right-panel-active .overlay-container {
-        transform: translateX(-100%);
+      .auth-brand {
+        animation: authWordmarkIn 260ms var(--auth-ease) 0ms both;
       }
 
-      .overlay {
-        background: #141720;
-        color: #F5F5F0;
+      .auth-panel-left {
         position: relative;
-        left: -100%;
-        height: 100%;
-        width: 200%;
-        transform: translateX(0);
-        transition: transform 0.7s cubic-bezier(0.16, 1, 0.3, 1);
-      }
-
-      .auth-card-wrap.right-panel-active .overlay {
-        transform: translateX(50%);
-      }
-
-      .overlay-panel {
-        position: absolute;
+        background-color: #12141A;
         display: flex;
+        flex-direction: column;
+        justify-content: center;
+        min-height: 560px;
+        animation: authPanelLeftIn 340ms var(--auth-ease) 60ms both;
+      }
+
+      .auth-panel-right {
+        position: relative;
+        background-color: #181A22;
+        display: flex;
+        flex-direction: column;
         align-items: center;
         justify-content: center;
-        flex-direction: column;
-        padding: 0 44px;
         text-align: center;
-        top: 0;
-        height: 100%;
-        width: 50%;
-        transform: translateX(0);
-        transition: transform 0.7s cubic-bezier(0.16, 1, 0.3, 1);
+        padding: 44px;
+        min-height: 560px;
+        animation: authPanelRightIn 340ms var(--auth-ease) 110ms both;
       }
 
-      .overlay-left {
-        transform: translateX(-20%);
+      .auth-view[hidden] {
+        display: none !important;
       }
 
-      .auth-card-wrap.right-panel-active .overlay-left {
-        transform: translateX(0);
+      .auth-view {
+        will-change: opacity, transform;
       }
 
-      .overlay-right {
-        right: 0;
-        transform: translateX(0);
+      /* Entrance keyframes (complete within 450ms: 110ms + 340ms = 450ms) */
+      @keyframes authWordmarkIn {
+        from { opacity: 0; }
+        to { opacity: 1; }
       }
 
-      .auth-card-wrap.right-panel-active .overlay-right {
-        transform: translateX(20%);
-      }
-
-      /* Mobile 3D Book Flip Responsive */
-      @media (max-width: 768px) {
-        .auth-card-wrap {
-          width: 100%;
-          max-width: 420px;
-          min-height: 560px;
-          perspective: 1200px;
+      @keyframes authDividerDraw {
+        from {
+          opacity: 0.25;
+          transform: translateX(-0.5px) scaleY(0);
         }
-
-        .overlay-container {
-          display: none;
-        }
-
-        .form-container {
-          width: 100%;
-          position: absolute;
-          top: 0;
-          left: 0;
-          height: 100%;
-          padding: 0;
-          backface-visibility: hidden;
-          transition: transform 0.7s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.5s ease;
-        }
-
-        .sign-in-container {
-          transform: rotateY(0deg);
-          z-index: 5;
+        to {
           opacity: 1;
-          pointer-events: all;
+          transform: translateX(-0.5px) scaleY(1);
         }
+      }
 
-        .sign-up-container {
-          transform: rotateY(180deg);
-          z-index: 1;
+      @keyframes authPanelLeftIn {
+        from {
           opacity: 0;
-          pointer-events: none;
+          transform: translateX(12px);
         }
-
-        .auth-card-wrap.right-panel-active .sign-in-container {
-          transform: rotateY(-180deg);
-          z-index: 1;
-          opacity: 0;
-          pointer-events: none;
-        }
-
-        .auth-card-wrap.right-panel-active .sign-up-container {
-          transform: rotateY(0deg);
-          z-index: 5;
+        to {
           opacity: 1;
-          pointer-events: all;
+          transform: translateX(0);
         }
+      }
 
-        .mobile-toggle {
-          display: block !important;
+      @keyframes authPanelRightIn {
+        from {
+          opacity: 0;
+          transform: translateX(-12px);
+        }
+        to {
+          opacity: 1;
+          transform: translateX(0);
+        }
+      }
+
+      /* Directional mode switch (280ms total: 125ms out + 155ms in) */
+      .auth-switch-out-left {
+        animation: authSwitchOutLeft 125ms var(--auth-ease) forwards;
+      }
+
+      .auth-switch-in-right {
+        animation: authSwitchInRight 155ms var(--auth-ease) both;
+      }
+
+      .auth-switch-out-right {
+        animation: authSwitchOutRight 125ms var(--auth-ease) forwards;
+      }
+
+      .auth-switch-in-left {
+        animation: authSwitchInLeft 155ms var(--auth-ease) both;
+      }
+
+      @keyframes authSwitchOutLeft {
+        from {
+          opacity: 1;
+          transform: translateX(0);
+        }
+        to {
+          opacity: 0;
+          transform: translateX(-16px);
+        }
+      }
+
+      @keyframes authSwitchInRight {
+        from {
+          opacity: 0;
+          transform: translateX(16px);
+        }
+        to {
+          opacity: 1;
+          transform: translateX(0);
+        }
+      }
+
+      @keyframes authSwitchOutRight {
+        from {
+          opacity: 1;
+          transform: translateX(0);
+        }
+        to {
+          opacity: 0;
+          transform: translateX(16px);
+        }
+      }
+
+      @keyframes authSwitchInLeft {
+        from {
+          opacity: 0;
+          transform: translateX(-16px);
+        }
+        to {
+          opacity: 1;
+          transform: translateX(0);
         }
       }
 
       .mobile-toggle {
         display: none;
       }
+
+      /* Single-column mobile layout: vertical fade in place of sideways movement */
+      @media (max-width: 767px) {
+        .auth-card-wrap {
+          width: 100%;
+          max-width: 420px;
+          min-height: 540px;
+          grid-template-columns: 1fr;
+        }
+
+        .auth-divider,
+        .auth-panel-right {
+          display: none;
+        }
+
+        .auth-panel-left {
+          min-height: 540px;
+          animation: authPanelMobileIn 320ms var(--auth-ease) 60ms both;
+        }
+
+        .mobile-toggle {
+          display: block;
+        }
+
+        .auth-switch-out-left {
+          animation: authSwitchMobileOutUp 125ms var(--auth-ease) forwards;
+        }
+
+        .auth-switch-in-right {
+          animation: authSwitchMobileInUp 155ms var(--auth-ease) both;
+        }
+
+        .auth-switch-out-right {
+          animation: authSwitchMobileOutDown 125ms var(--auth-ease) forwards;
+        }
+
+        .auth-switch-in-left {
+          animation: authSwitchMobileInDown 155ms var(--auth-ease) both;
+        }
+      }
+
+      @keyframes authPanelMobileIn {
+        from {
+          opacity: 0;
+          transform: translateY(10px);
+        }
+        to {
+          opacity: 1;
+          transform: translateY(0);
+        }
+      }
+
+      @keyframes authSwitchMobileOutUp {
+        from {
+          opacity: 1;
+          transform: translateY(0);
+        }
+        to {
+          opacity: 0;
+          transform: translateY(-8px);
+        }
+      }
+
+      @keyframes authSwitchMobileInUp {
+        from {
+          opacity: 0;
+          transform: translateY(10px);
+        }
+        to {
+          opacity: 1;
+          transform: translateY(0);
+        }
+      }
+
+      @keyframes authSwitchMobileOutDown {
+        from {
+          opacity: 1;
+          transform: translateY(0);
+        }
+        to {
+          opacity: 0;
+          transform: translateY(8px);
+        }
+      }
+
+      @keyframes authSwitchMobileInDown {
+        from {
+          opacity: 0;
+          transform: translateY(-10px);
+        }
+        to {
+          opacity: 1;
+          transform: translateY(0);
+        }
+      }
+
+      /* Honor prefers-reduced-motion with immediate transitions */
+      @media (prefers-reduced-motion: reduce) {
+        .auth-brand,
+        .auth-divider,
+        .auth-panel-left,
+        .auth-panel-right,
+        .auth-switch-out-left,
+        .auth-switch-in-right,
+        .auth-switch-out-right,
+        .auth-switch-in-left {
+          animation: none !important;
+          transition: none !important;
+          transform: none !important;
+        }
+
+        .auth-divider {
+          transform: translateX(-0.5px) scaleY(1) !important;
+        }
+
+        .auth-shell,
+        .auth-return-link {
+          transition: none !important;
+        }
+      }
     </style>
 </head>
 
-<body class="bg-[#0B0C10] flex flex-col justify-center items-center min-h-screen p-4 sm:p-6 relative overflow-hidden select-none">
+<body id="auth-page" data-initial-mode="<%= authMode %>" class="bg-[#0B0C10] flex flex-col justify-center items-center min-h-screen p-4 sm:p-6 relative overflow-x-hidden">
     
     <!-- Background Vignette & Ambient Glow -->
     <div class="absolute inset-0 bg-radial pointer-events-none opacity-60"></div>
@@ -234,243 +393,479 @@
     <div class="absolute -bottom-32 -right-32 w-96 h-96 bg-gold/5 rounded-full blur-3xl pointer-events-none"></div>
 
     <!-- Return to Website Home Link -->
-    <a href="/" class="absolute top-6 left-6 sm:top-8 sm:left-10 z-30 inline-flex items-center gap-2 text-xs uppercase tracking-[0.24em] text-sand-muted hover:text-gold transition-colors font-sans">
-      <i class="fa-solid fa-arrow-left text-[10px]"></i>
+    <a href="/" id="returnToAtelier" class="auth-return-link absolute top-6 left-6 sm:top-8 sm:left-10 z-30 inline-flex items-center gap-2 text-xs uppercase tracking-[0.24em] text-sand-muted hover:text-gold font-sans">
+      <i class="fa-solid fa-arrow-left text-[10px]" aria-hidden="true"></i>
       <span>Return to Atelier</span>
     </a>
 
-    <!-- Top Monogram -->
-    <div class="text-center mb-8 z-10">
-      <span class="font-cinzel text-xl sm:text-2xl tracking-[0.3em] text-[#F5F5F0] block">
-        MURAKAMI
-      </span>
-      <span class="text-[10px] uppercase tracking-[0.3em] text-gold font-sans block mt-1">
-        Private Guest & Staff Portal · 会員入口
-      </span>
-    </div>
-
     <!-- TOAST NOTIFICATION CONTAINER -->
-    <div id="toast-container" class="fixed top-8 right-6 z-[120] flex flex-col gap-3 pointer-events-none"></div>
+    <div id="toast-container" class="fixed top-8 right-6 z-[120] flex flex-col gap-3 pointer-events-none" aria-live="polite"></div>
 
-    <!-- AUTHENTICATION CARD WRAPPER -->
-    <div class="auth-card-wrap bg-[#12141A] border border-white/10 shadow-[0_25px_60px_-15px_rgba(0,0,0,0.8)] relative z-20" id="container">
+    <main class="auth-shell relative z-20">
+      <!-- Top Monogram -->
+      <div id="auth-brand" class="auth-brand text-center mb-8 z-10">
+        <span class="font-cinzel text-xl sm:text-2xl tracking-[0.3em] text-[#F5F5F0] block">
+          MURAKAMI
+        </span>
+        <span class="text-[10px] uppercase tracking-[0.3em] text-gold font-sans block mt-1">
+          Private Guest &amp; Staff Portal · 会員入口
+        </span>
+      </div>
 
-        <!-- 1. SIGN UP (REGISTER) FORM -->
-        <div class="form-container sign-up-container">
-            <form onsubmit="handleAuth(event, '/register')" class="bg-[#12141A] flex flex-col items-center justify-center h-full px-8 sm:px-12 text-center text-sand">
-                <span class="text-[10px] uppercase tracking-[0.28em] text-gold font-sans block mb-1">Privilege Access</span>
-                <h2 class="font-serif text-3xl uppercase tracking-[0.08em] text-white mb-2">Create Account</h2>
-                <p class="font-serif italic text-sand-muted text-xs mb-6">Join our private dining registry for bespoke allocations.</p>
+      <!-- AUTHENTICATION CARD WRAPPER (STEADY FRAME) -->
+      <div class="auth-card-wrap bg-[#12141A] border border-white/10 shadow-[0_25px_60px_-15px_rgba(0,0,0,0.8)]" id="container">
 
-                <!-- Google OAuth -->
-                <a href="/auth/google" class="border border-white/10 w-full py-2.5 mb-4 flex justify-center items-center gap-3 text-xs uppercase tracking-[0.18em] text-sand hover:border-gold/60 hover:text-gold transition-colors bg-white/5">
-                    <i class="fab fa-google text-xs text-gold"></i>
-                    <span>Register with Google</span>
-                </a>
+        <!-- CENTER GOLD DIVIDER -->
+        <div id="auth-divider" class="auth-divider" aria-hidden="true"></div>
 
-                <div class="flex items-center gap-3 w-full my-3">
-                  <span class="flex-1 h-[1px] bg-white/10"></span>
-                  <span class="text-[10px] uppercase tracking-[0.2em] text-sand-muted">or register credentials</span>
-                  <span class="flex-1 h-[1px] bg-white/10"></span>
-                </div>
+        <!-- LEFT PANEL: ACTIVE FORM -->
+        <section id="auth-left-panel" class="auth-panel-left" aria-label="Authentication form">
 
-                <div class="w-full space-y-3 mb-6">
-                  <input type="email" name="username" placeholder="EMAIL ADDRESS" required
-                      class="bg-[#181A22] border border-white/10 px-4 py-3 w-full text-xs tracking-[0.16em] uppercase text-sand focus:outline-none focus:border-gold transition-colors placeholder:text-sand-muted/50" />
-                  <input type="password" name="password" placeholder="PASSWORD (MIN 6 CHARS)" required
-                      class="bg-[#181A22] border border-white/10 px-4 py-3 w-full text-xs tracking-[0.16em] uppercase text-sand focus:outline-none focus:border-gold transition-colors placeholder:text-sand-muted/50" />
-                </div>
+          <!-- SIGN IN (LOGIN) VIEW -->
+          <div id="sign-in-view" class="auth-view h-full" aria-hidden="<%= isRegister ? 'true' : 'false' %>"<% if (isRegister) { %> hidden<% } %>>
+              <form id="signInForm" action="/login" method="POST" onsubmit="handleAuth(event, '/login')" class="bg-[#12141A] flex flex-col items-center justify-center h-full px-8 sm:px-12 py-10 text-center text-sand">
+                  <span class="text-[10px] uppercase tracking-[0.28em] text-gold font-sans block mb-1">Maison Murakami</span>
+                  <h1 id="signInHeading" tabindex="-1" class="font-serif text-3xl uppercase tracking-[0.08em] text-white mb-2">Member Sign In</h1>
+                  <p class="font-serif italic text-sand-muted text-xs mb-6">Enter your guest or staff credentials.</p>
 
-                <button type="submit" class="w-full py-3.5 bg-gold text-[#0B0C10] text-xs font-semibold uppercase tracking-[0.22em] border border-gold hover:bg-transparent hover:text-gold transition-all duration-300">
-                    Register Privilege
-                </button>
+                  <!-- Inline error feedback for failed login -->
+                  <div id="signInError" role="alert" aria-live="assertive" class="hidden w-full mb-4 px-3.5 py-2.5 bg-[#8B2635]/25 border border-[#8B2635] text-left text-xs text-[#F5F5F0] select-text"></div>
 
-                <p class="mobile-toggle text-xs text-sand-muted tracking-wider mt-6">
-                    Already a member? <button type="button" id="mobileSignIn" class="text-gold uppercase tracking-widest font-semibold ml-1">Sign In</button>
-                </p>
-            </form>
-        </div>
+                  <!-- Google OAuth (immediate) -->
+                  <a href="/auth/google" class="border border-white/10 w-full py-2.5 mb-4 flex justify-center items-center gap-3 text-xs uppercase tracking-[0.18em] text-sand hover:border-gold/60 hover:text-gold transition-colors bg-white/5">
+                      <i class="fab fa-google text-xs text-gold" aria-hidden="true"></i>
+                      <span>Sign In with Google</span>
+                  </a>
 
-        <!-- 2. SIGN IN (LOGIN) FORM -->
-        <div class="form-container sign-in-container">
-            <form onsubmit="handleAuth(event, '/login')" class="bg-[#12141A] flex flex-col items-center justify-center h-full px-8 sm:px-12 text-center text-sand">
-                <span class="text-[10px] uppercase tracking-[0.28em] text-gold font-sans block mb-1">Maison Murakami</span>
-                <h2 class="font-serif text-3xl uppercase tracking-[0.08em] text-white mb-2">Member Sign In</h2>
-                <p class="font-serif italic text-sand-muted text-xs mb-6">Enter your guest or staff credentials.</p>
+                  <div class="flex items-center gap-3 w-full my-3">
+                    <span class="flex-1 h-[1px] bg-white/10"></span>
+                    <span class="text-[10px] uppercase tracking-[0.2em] text-sand-muted">or continue with email</span>
+                    <span class="flex-1 h-[1px] bg-white/10"></span>
+                  </div>
 
-                <!-- Google OAuth -->
-                <a href="/auth/google" class="border border-white/10 w-full py-2.5 mb-4 flex justify-center items-center gap-3 text-xs uppercase tracking-[0.18em] text-sand hover:border-gold/60 hover:text-gold transition-colors bg-white/5">
-                    <i class="fab fa-google text-xs text-gold"></i>
-                    <span>Sign In with Google</span>
-                </a>
+                  <div class="w-full space-y-3 mb-4">
+                    <input type="email" name="username" autocomplete="email" placeholder="EMAIL ADDRESS" required
+                        class="bg-[#181A22] border border-white/10 px-4 py-3 w-full text-xs tracking-[0.16em] text-sand focus:outline-none focus:border-gold transition-colors placeholder:text-sand-muted/50 placeholder:uppercase" />
+                    <input type="password" name="password" autocomplete="current-password" placeholder="PASSWORD" required
+                        class="bg-[#181A22] border border-white/10 px-4 py-3 w-full text-xs tracking-[0.16em] text-sand focus:outline-none focus:border-gold transition-colors placeholder:text-sand-muted/50 placeholder:uppercase" />
+                  </div>
 
-                <div class="flex items-center gap-3 w-full my-3">
-                  <span class="flex-1 h-[1px] bg-white/10"></span>
-                  <span class="text-[10px] uppercase tracking-[0.2em] text-sand-muted">or continue with email</span>
-                  <span class="flex-1 h-[1px] bg-white/10"></span>
-                </div>
+                  <button type="button" onclick="showNotification('Please contact the concierge desk at concierge@murakamisushi.com to reset your credentials.', 'info')" class="text-[10px] uppercase tracking-[0.2em] text-sand-muted hover:text-gold transition-colors mb-6 self-end bg-transparent border-0 p-0 cursor-pointer">
+                    Forgot Password?
+                  </button>
 
-                <div class="w-full space-y-3 mb-4">
-                  <input type="email" name="username" placeholder="EMAIL ADDRESS" required
-                      class="bg-[#181A22] border border-white/10 px-4 py-3 w-full text-xs tracking-[0.16em] uppercase text-sand focus:outline-none focus:border-gold transition-colors placeholder:text-sand-muted/50" />
-                  <input type="password" name="password" placeholder="PASSWORD" required
-                      class="bg-[#181A22] border border-white/10 px-4 py-3 w-full text-xs tracking-[0.16em] uppercase text-sand focus:outline-none focus:border-gold transition-colors placeholder:text-sand-muted/50" />
-                </div>
+                  <button type="submit" class="w-full py-3.5 bg-gold text-[#0B0C10] text-xs font-semibold uppercase tracking-[0.22em] border border-gold hover:bg-transparent hover:text-gold transition-colors duration-200 cursor-pointer">
+                      Authenticate
+                  </button>
 
-                <a href="#" onclick="showNotification('Please contact the concierge desk at concierge@murakamisushi.com to reset your credentials.', 'info')" class="text-[10px] uppercase tracking-[0.2em] text-sand-muted hover:text-gold transition-colors mb-6 self-end">
-                  Forgot Password?
-                </a>
+                  <p class="mobile-toggle text-xs text-sand-muted tracking-wider mt-6">
+                      New guest? <a href="/register" id="mobileSignUp" data-auth-switch="register" class="text-gold uppercase tracking-widest font-semibold ml-1 hover:text-gold-light">Create Account</a>
+                  </p>
+              </form>
+          </div>
 
-                <button type="submit" class="w-full py-3.5 bg-gold text-[#0B0C10] text-xs font-semibold uppercase tracking-[0.22em] border border-gold hover:bg-transparent hover:text-gold transition-all duration-300">
-                    Authenticate
-                </button>
+          <!-- SIGN UP (REGISTER) VIEW -->
+          <div id="sign-up-view" class="auth-view h-full" aria-hidden="<%= isRegister ? 'false' : 'true' %>"<% if (!isRegister) { %> hidden<% } %>>
+              <form id="signUpForm" action="/register" method="POST" onsubmit="handleAuth(event, '/register')" class="bg-[#12141A] flex flex-col items-center justify-center h-full px-8 sm:px-12 py-10 text-center text-sand">
+                  <span class="text-[10px] uppercase tracking-[0.28em] text-gold font-sans block mb-1">Privilege Access</span>
+                  <h1 id="signUpHeading" tabindex="-1" class="font-serif text-3xl uppercase tracking-[0.08em] text-white mb-2">Create Account</h1>
+                  <p class="font-serif italic text-sand-muted text-xs mb-6">Join our private dining registry for bespoke allocations.</p>
 
-                <p class="mobile-toggle text-xs text-sand-muted tracking-wider mt-6">
-                    New guest? <button type="button" id="mobileSignUp" class="text-gold uppercase tracking-widest font-semibold ml-1">Create Account</button>
-                </p>
-            </form>
-        </div>
+                  <!-- Inline error feedback for failed registration -->
+                  <div id="signUpError" role="alert" aria-live="assertive" class="hidden w-full mb-4 px-3.5 py-2.5 bg-[#8B2635]/25 border border-[#8B2635] text-left text-xs text-[#F5F5F0] select-text"></div>
 
-        <!-- 3. SLIDING OVERLAY (DESKTOP) -->
-        <div class="overlay-container">
-            <div class="overlay">
-                <!-- Left Overlay Panel (shows when right panel active) -->
-                <div class="overlay-panel overlay-left bg-[#181A22] border-r border-white/10">
-                    <span class="text-[10px] uppercase tracking-[0.3em] text-gold font-sans block mb-2">Welcome Back</span>
-                    <h3 class="font-serif text-3xl uppercase tracking-[0.1em] text-white mb-4">Already Registered?</h3>
-                    <p class="font-serif italic text-sand-muted text-sm leading-relaxed mb-8 max-w-xs">
-                        Access your table reservations, order archives, and private cellar selections.
-                    </p>
-                    <button id="signIn" class="px-8 py-3 border border-gold/60 text-gold text-xs uppercase tracking-[0.22em] hover:bg-gold hover:text-[#0B0C10] transition-colors">
-                        Sign In Instead
-                    </button>
-                </div>
+                  <!-- Google OAuth (immediate) -->
+                  <a href="/auth/google" class="border border-white/10 w-full py-2.5 mb-4 flex justify-center items-center gap-3 text-xs uppercase tracking-[0.18em] text-sand hover:border-gold/60 hover:text-gold transition-colors bg-white/5">
+                      <i class="fab fa-google text-xs text-gold" aria-hidden="true"></i>
+                      <span>Register with Google</span>
+                  </a>
 
-                <!-- Right Overlay Panel (shows by default) -->
-                <div class="overlay-panel overlay-right bg-[#181A22] border-l border-white/10">
-                    <span class="text-[10px] uppercase tracking-[0.3em] text-gold font-sans block mb-2">Exclusive Lineage</span>
-                    <h3 class="font-serif text-3xl uppercase tracking-[0.1em] text-white mb-4">A New Guest?</h3>
-                    <p class="font-serif italic text-sand-muted text-sm leading-relaxed mb-8 max-w-xs">
-                        Create an account to track your orders, book omakase counters, and receive seasonal releases.
-                    </p>
-                    <button id="signUp" class="px-8 py-3 border border-gold/60 text-gold text-xs uppercase tracking-[0.22em] hover:bg-gold hover:text-[#0B0C10] transition-colors">
-                        Create Account
-                    </button>
-                </div>
-            </div>
-        </div>
+                  <div class="flex items-center gap-3 w-full my-3">
+                    <span class="flex-1 h-[1px] bg-white/10"></span>
+                    <span class="text-[10px] uppercase tracking-[0.2em] text-sand-muted">or register credentials</span>
+                    <span class="flex-1 h-[1px] bg-white/10"></span>
+                  </div>
 
-    </div>
+                  <div class="w-full space-y-3 mb-6">
+                    <input type="email" name="username" autocomplete="email" placeholder="EMAIL ADDRESS" required
+                        class="bg-[#181A22] border border-white/10 px-4 py-3 w-full text-xs tracking-[0.16em] text-sand focus:outline-none focus:border-gold transition-colors placeholder:text-sand-muted/50 placeholder:uppercase" />
+                    <input type="password" name="password" autocomplete="new-password" placeholder="PASSWORD (MIN 6 CHARS)" required
+                        class="bg-[#181A22] border border-white/10 px-4 py-3 w-full text-xs tracking-[0.16em] text-sand focus:outline-none focus:border-gold transition-colors placeholder:text-sand-muted/50 placeholder:uppercase" />
+                  </div>
+
+                  <button type="submit" class="w-full py-3.5 bg-gold text-[#0B0C10] text-xs font-semibold uppercase tracking-[0.22em] border border-gold hover:bg-transparent hover:text-gold transition-colors duration-200 cursor-pointer">
+                      Register Privilege
+                  </button>
+
+                  <p class="mobile-toggle text-xs text-sand-muted tracking-wider mt-6">
+                      Already a member? <a href="/login" id="mobileSignIn" data-auth-switch="login" class="text-gold uppercase tracking-widest font-semibold ml-1 hover:text-gold-light">Sign In</a>
+                  </p>
+              </form>
+          </div>
+
+        </section>
+
+        <!-- RIGHT PANEL: COMPANION EDITORIAL PANEL (DESKTOP) -->
+        <aside id="auth-right-panel" class="auth-panel-right" aria-label="Account options">
+
+          <!-- Shown when on Sign In -->
+          <div id="editorial-sign-in" class="auth-view flex flex-col items-center justify-center" aria-hidden="<%= isRegister ? 'true' : 'false' %>"<% if (isRegister) { %> hidden<% } %>>
+              <span class="text-[10px] uppercase tracking-[0.3em] text-gold font-sans block mb-2">Exclusive Lineage</span>
+              <h2 class="font-serif text-3xl uppercase tracking-[0.1em] text-white mb-4">A New Guest?</h2>
+              <p class="font-serif italic text-sand-muted text-sm leading-relaxed mb-8 max-w-xs">
+                  Create an account to track your orders, book omakase counters, and receive seasonal releases.
+              </p>
+              <a href="/register" id="signUp" data-auth-switch="register" class="inline-block px-8 py-3 border border-gold/60 text-gold text-xs uppercase tracking-[0.22em] hover:bg-gold hover:text-[#0B0C10] transition-colors">
+                  Create Account
+              </a>
+          </div>
+
+          <!-- Shown when on Register -->
+          <div id="editorial-sign-up" class="auth-view flex flex-col items-center justify-center" aria-hidden="<%= isRegister ? 'false' : 'true' %>"<% if (!isRegister) { %> hidden<% } %>>
+              <span class="text-[10px] uppercase tracking-[0.3em] text-gold font-sans block mb-2">Welcome Back</span>
+              <h2 class="font-serif text-3xl uppercase tracking-[0.1em] text-white mb-4">Already Registered?</h2>
+              <p class="font-serif italic text-sand-muted text-sm leading-relaxed mb-8 max-w-xs">
+                  Access your table reservations, order archives, and private cellar selections.
+              </p>
+              <a href="/login" id="signIn" data-auth-switch="login" class="inline-block px-8 py-3 border border-gold/60 text-gold text-xs uppercase tracking-[0.22em] hover:bg-gold hover:text-[#0B0C10] transition-colors">
+                  Sign In Instead
+              </a>
+          </div>
+
+        </aside>
+
+      </div>
+    </main>
 
     <!-- SCRIPT LOGIC -->
     <script>
-        const signUpButton = document.getElementById('signUp');
-        const signInButton = document.getElementById('signIn');
-        const mobileSignUp = document.getElementById('mobileSignUp');
-        const mobileSignIn = document.getElementById('mobileSignIn');
-        const container = document.getElementById('container');
+      (function () {
+        const pageEl = document.getElementById('auth-page');
+        const signInView = document.getElementById('sign-in-view');
+        const signUpView = document.getElementById('sign-up-view');
+        const editorialSignIn = document.getElementById('editorial-sign-in');
+        const editorialSignUp = document.getElementById('editorial-sign-up');
+        const signInHeading = document.getElementById('signInHeading');
+        const signUpHeading = document.getElementById('signUpHeading');
+        const returnLink = document.getElementById('returnToAtelier');
 
-        function activateSignUp() { container.classList.add("right-panel-active"); }
-        function activateSignIn() { container.classList.remove("right-panel-active"); }
+        const SWITCH_OUT_MS = 125;
+        const SWITCH_IN_MS = 155;
+        const EXIT_FADE_MS = 140;
 
-        if (signUpButton) signUpButton.addEventListener('click', activateSignUp);
-        if (signInButton) signInButton.addEventListener('click', activateSignIn);
-        if (mobileSignUp) mobileSignUp.addEventListener('click', activateSignUp);
-        if (mobileSignIn) mobileSignIn.addEventListener('click', activateSignIn);
+        const SWITCH_CLASSES = [
+          'auth-switch-out-left',
+          'auth-switch-in-right',
+          'auth-switch-out-right',
+          'auth-switch-in-left',
+        ];
+
+        function prefersReducedMotion() {
+          return Boolean(
+            window.matchMedia &&
+            window.matchMedia('(prefers-reduced-motion: reduce)').matches
+          );
+        }
+
+        function modeFromPathname(pathname) {
+          return String(pathname || '').toLowerCase() === '/register' ? 'register' : 'login';
+        }
+
+        let currentMode = pageEl && pageEl.dataset.initialMode === 'register'
+          ? 'register'
+          : modeFromPathname(window.location.pathname);
+        let switchToken = 0;
+
+        function clearSwitchClasses(elements) {
+          elements.forEach((el) => {
+            if (el && el.classList) {
+              SWITCH_CLASSES.forEach((cls) => el.classList.remove(cls));
+            }
+          });
+        }
+
+        function getViewsForMode(mode) {
+          if (mode === 'register') {
+            return {
+              formView: signUpView,
+              editorialView: editorialSignUp,
+              heading: signUpHeading,
+              title: 'Create Account · Murakami Atelier',
+              url: '/register',
+            };
+          }
+          return {
+            formView: signInView,
+            editorialView: editorialSignIn,
+            heading: signInHeading,
+            title: 'Member Sign In · Murakami Atelier',
+            url: '/login',
+          };
+        }
+
+        function setViewVisibility(viewEl, visible) {
+          if (!viewEl) return;
+          viewEl.hidden = !visible;
+          viewEl.setAttribute('aria-hidden', visible ? 'false' : 'true');
+        }
+
+        function applyModeImmediate(targetMode, { updateHistory = false, moveFocus = false } = {}) {
+          const from = getViewsForMode(targetMode === 'register' ? 'login' : 'register');
+          const to = getViewsForMode(targetMode);
+
+          clearSwitchClasses([from.formView, from.editorialView, to.formView, to.editorialView]);
+          setViewVisibility(from.formView, false);
+          setViewVisibility(from.editorialView, false);
+          setViewVisibility(to.formView, true);
+          setViewVisibility(to.editorialView, true);
+
+          currentMode = targetMode;
+          document.title = to.title;
+          if (updateHistory && window.history && typeof window.history.pushState === 'function') {
+            if (window.location.pathname !== to.url) {
+              window.history.pushState({ mode: targetMode }, '', to.url);
+            }
+          }
+          if (moveFocus && to.heading && typeof to.heading.focus === 'function') {
+            to.heading.focus();
+          }
+        }
+
+        function switchMode(targetMode, { updateHistory = true, moveFocus = true } = {}) {
+          if (targetMode === currentMode) {
+            if (moveFocus) {
+              const active = getViewsForMode(currentMode);
+              if (active.heading && typeof active.heading.focus === 'function') {
+                active.heading.focus();
+              }
+            }
+            return;
+          }
+
+          switchToken += 1;
+          const myToken = switchToken;
+
+          if (prefersReducedMotion()) {
+            applyModeImmediate(targetMode, { updateHistory, moveFocus });
+            return;
+          }
+
+          const from = getViewsForMode(currentMode);
+          const to = getViewsForMode(targetMode);
+          const goingToRegister = targetMode === 'register';
+          const outClass = goingToRegister ? 'auth-switch-out-left' : 'auth-switch-out-right';
+          const inClass = goingToRegister ? 'auth-switch-in-right' : 'auth-switch-in-left';
+
+          const outgoing = [from.formView, from.editorialView].filter(Boolean);
+          const incoming = [to.formView, to.editorialView].filter(Boolean);
+
+          clearSwitchClasses([...outgoing, ...incoming]);
+          outgoing.forEach((el) => el.classList.add(outClass));
+
+          window.setTimeout(() => {
+            if (myToken !== switchToken) return;
+
+            clearSwitchClasses(outgoing);
+            outgoing.forEach((el) => setViewVisibility(el, false));
+
+            incoming.forEach((el) => {
+              setViewVisibility(el, true);
+              el.classList.add(inClass);
+            });
+
+            currentMode = targetMode;
+            document.title = to.title;
+            if (updateHistory && window.history && typeof window.history.pushState === 'function') {
+              if (window.location.pathname !== to.url) {
+                window.history.pushState({ mode: targetMode }, '', to.url);
+              }
+            }
+            if (moveFocus && to.heading && typeof to.heading.focus === 'function') {
+              to.heading.focus();
+            }
+
+            window.setTimeout(() => {
+              if (myToken !== switchToken) return;
+              clearSwitchClasses(incoming);
+            }, SWITCH_IN_MS);
+          }, SWITCH_OUT_MS);
+        }
+
+        // Progressive enhancement for /login <-> /register links
+        document.querySelectorAll('[data-auth-switch]').forEach((link) => {
+          link.addEventListener('click', (event) => {
+            if (
+              event.defaultPrevented ||
+              event.button !== 0 ||
+              event.metaKey ||
+              event.ctrlKey ||
+              event.shiftKey ||
+              event.altKey
+            ) {
+              return;
+            }
+            event.preventDefault();
+            const targetMode = link.getAttribute('data-auth-switch') === 'register' ? 'register' : 'login';
+            switchMode(targetMode, { updateHistory: true, moveFocus: true });
+          });
+        });
+
+        // Preserve browser Back & Forward navigation
+        window.addEventListener('popstate', (event) => {
+          const targetMode = (event.state && event.state.mode) || modeFromPathname(window.location.pathname);
+          switchMode(targetMode, { updateHistory: false, moveFocus: true });
+        });
+
+        // Brief 140ms fade-out for Return to Atelier (immediate under reduced motion)
+        if (returnLink) {
+          returnLink.addEventListener('click', (event) => {
+            if (
+              event.defaultPrevented ||
+              event.button !== 0 ||
+              event.metaKey ||
+              event.ctrlKey ||
+              event.shiftKey ||
+              event.altKey ||
+              prefersReducedMotion()
+            ) {
+              return;
+            }
+            event.preventDefault();
+            const destination = returnLink.getAttribute('href') || '/';
+            document.body.classList.add('auth-page-exiting');
+            window.setTimeout(() => {
+              window.location.assign(destination);
+            }, EXIT_FADE_MS);
+          });
+        }
+
+        // Restore visibility if returning via browser bfcache
+        window.addEventListener('pageshow', () => {
+          document.body.classList.remove('auth-page-exiting');
+        });
 
         // NOTIFICATION TOAST
         function showNotification(message, type = 'success') {
-            const toastContainer = document.getElementById('toast-container');
-            const toast = document.createElement('div');
+          const toastContainer = document.getElementById('toast-container');
+          if (!toastContainer) return;
+          const toast = document.createElement('div');
 
-            let bgClass, icon;
-            if (type === 'error') {
-                bgClass = 'bg-[#8B2635] border border-white/20';
-                icon = '<i class="fa-solid fa-circle-exclamation text-white"></i>';
-            } else if (type === 'info') {
-                bgClass = 'bg-[#181A22] border border-gold/50';
-                icon = '<i class="fa-solid fa-circle-info text-gold"></i>';
-            } else {
-                bgClass = 'bg-[#12141A] border border-gold/60';
-                icon = '<i class="fa-solid fa-circle-check text-gold"></i>';
-            }
+          let bgClass;
+          let icon;
+          if (type === 'error') {
+            bgClass = 'bg-[#8B2635] border border-white/20';
+            icon = '<i class="fa-solid fa-circle-exclamation text-white" aria-hidden="true"></i>';
+          } else if (type === 'info') {
+            bgClass = 'bg-[#181A22] border border-gold/50';
+            icon = '<i class="fa-solid fa-circle-info text-gold" aria-hidden="true"></i>';
+          } else {
+            bgClass = 'bg-[#12141A] border border-gold/60';
+            icon = '<i class="fa-solid fa-circle-check text-gold" aria-hidden="true"></i>';
+          }
 
-            toast.className = `${bgClass} text-[#F5F5F0] px-6 py-4 shadow-2xl flex items-center gap-3 transform translate-x-full transition-all duration-500 opacity-0 min-w-[320px] pointer-events-auto backdrop-blur-md`;
-            toast.innerHTML = `
-                <div class="text-base">${icon}</div>
-                <div class="flex flex-col">
-                    <span class="font-sans text-[10px] uppercase tracking-[0.2em] text-sand-muted">${type}</span>
-                    <span class="font-sans text-xs tracking-wider text-sand">${message}</span>
-                </div>
-            `;
+          toast.className = `${bgClass} text-[#F5F5F0] px-6 py-4 shadow-2xl flex items-center gap-3 transform translate-x-full transition-all duration-300 opacity-0 min-w-[300px] pointer-events-auto backdrop-blur-md`;
+          toast.innerHTML = `
+            <div class="text-base">${icon}</div>
+            <div class="flex flex-col">
+              <span class="font-sans text-[10px] uppercase tracking-[0.2em] text-sand-muted">${type}</span>
+              <span class="font-sans text-xs tracking-wider text-sand"></span>
+            </div>
+          `;
+          const msgSpan = toast.querySelectorAll('span')[1];
+          if (msgSpan) msgSpan.textContent = message;
 
-            toastContainer.appendChild(toast);
+          toastContainer.appendChild(toast);
 
-            setTimeout(() => {
-                toast.classList.remove('translate-x-full', 'opacity-0');
-            }, 10);
+          window.setTimeout(() => {
+            toast.classList.remove('translate-x-full', 'opacity-0');
+          }, 10);
 
-            setTimeout(() => {
-                toast.classList.add('translate-x-full', 'opacity-0');
-                setTimeout(() => toast.remove(), 500);
-            }, 3500);
+          window.setTimeout(() => {
+            toast.classList.add('translate-x-full', 'opacity-0');
+            window.setTimeout(() => toast.remove(), 350);
+          }, 3500);
         }
 
-        // AUTH HANDLER
+        function setFormError(form, message) {
+          const errorBox = form.querySelector('[role="alert"]');
+          if (!errorBox) return;
+          if (message) {
+            errorBox.textContent = message;
+            errorBox.classList.remove('hidden');
+          } else {
+            errorBox.textContent = '';
+            errorBox.classList.add('hidden');
+          }
+        }
+
+        // AUTH HANDLER (immediate submission; failed login keeps form visible & usable)
         async function handleAuth(event, endpoint) {
-            event.preventDefault();
+          event.preventDefault();
 
-            const form = event.target;
-            const btn = form.querySelector('button[type="submit"]');
-            const originalText = btn.innerText;
+          const form = event.target;
+          const btn = form.querySelector('button[type="submit"]');
+          const originalText = btn ? btn.textContent : '';
 
-            btn.innerText = "AUTHENTICATING...";
+          setFormError(form, '');
+
+          if (btn) {
+            btn.textContent = 'AUTHENTICATING...';
             btn.disabled = true;
             btn.classList.add('opacity-70', 'cursor-not-allowed');
+          }
 
-            const formData = new FormData(form);
-            const data = Object.fromEntries(formData.entries());
+          const formData = new FormData(form);
+          const data = Object.fromEntries(formData.entries());
 
-            try {
-                const response = await fetch(endpoint, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(data)
-                });
+          try {
+            const response = await fetch(endpoint, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(data),
+            });
 
-                const result = await response.json().catch(() => ({}));
+            const result = await response.json().catch(() => ({}));
 
-                if (response.ok) {
-                    showNotification(result.message || 'Authentication Successful.', 'success');
-
-                    let targetUrl = result.targetUrl;
-                    if (!targetUrl) {
-                        const role = result.role || (result.user && result.user.role);
-                        if (['admin', 'manager', 'store_manager', 'cashier'].includes(role)) {
-                            targetUrl = '/admin/dashboard';
-                        } else if (role === 'staff') {
-                            targetUrl = '/staff/menu';
-                        } else {
-                            targetUrl = '/';
-                        }
-                    }
-
-                    setTimeout(() => {
-                        window.location.href = targetUrl;
-                    }, 1000);
+            if (response.ok) {
+              let targetUrl = result.targetUrl;
+              if (!targetUrl) {
+                const role = result.role || (result.user && result.user.role);
+                if (['admin', 'manager', 'store_manager', 'cashier'].includes(role)) {
+                  targetUrl = '/admin/dashboard';
+                } else if (role === 'staff') {
+                  targetUrl = '/staff/menu';
                 } else {
-                    showNotification(result.error || 'Authentication Failed', 'error');
-                    btn.innerText = originalText;
-                    btn.disabled = false;
-                    btn.classList.remove('opacity-70', 'cursor-not-allowed');
+                  targetUrl = '/';
                 }
-            } catch (err) {
-                showNotification('Network connection error', 'error');
-                btn.innerText = originalText;
-                btn.disabled = false;
-                btn.classList.remove('opacity-70', 'cursor-not-allowed');
+              }
+              window.location.assign(targetUrl);
+              return;
             }
+
+            const errMsg = result.error || 'Authentication Failed';
+            setFormError(form, errMsg);
+            showNotification(errMsg, 'error');
+            if (btn) {
+              btn.textContent = originalText;
+              btn.disabled = false;
+              btn.classList.remove('opacity-70', 'cursor-not-allowed');
+            }
+          } catch (err) {
+            const netMsg = 'Network connection error. Please try again.';
+            setFormError(form, netMsg);
+            showNotification(netMsg, 'error');
+            if (btn) {
+              btn.textContent = originalText;
+              btn.disabled = false;
+              btn.classList.remove('opacity-70', 'cursor-not-allowed');
+            }
+          }
         }
+
+        window.showNotification = showNotification;
+        window.handleAuth = handleAuth;
+        window.__authSwitchMode = switchMode;
+      })();
     </script>
 </body>
 
