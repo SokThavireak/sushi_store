@@ -21,8 +21,8 @@
         </div>
 
         <% if (typeof user !== 'undefined' && ['admin', 'manager', 'store_manager', 'staff', 'cashier'].includes(user.role)) { %>
-            <div class="mb-4">
-                <label class="block text-xs font-bold text-gray-500 mb-1 uppercase">Select Table</label>
+            <div class="mb-3">
+                <label class="block text-xs font-bold text-gray-500 mb-1 uppercase">Select Table (Required)</label>
                 <select id="staff-table-select" class="w-full p-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-indigo-500 font-bold text-gray-700">
                     <option value="">-- Choose Table --</option>
                     <% for(let i=1; i<=30; i++) { %>
@@ -30,6 +30,11 @@
                     <% } %>
                     <option value="Takeaway">Takeaway</option>
                 </select>
+            </div>
+
+            <div class="mb-4">
+                <label class="block text-xs font-bold text-gray-500 mb-1 uppercase">Preparation Notes (Chef Ticket)</label>
+                <input id="staff-prep-notes" type="text" maxlength="200" placeholder="e.g. No wasabi, extra ginger..." class="w-full p-2.5 border border-gray-300 rounded-lg text-sm text-gray-700 focus:ring-2 focus:ring-indigo-500" />
             </div>
 
             <button id="checkout-btn" onclick="createStaffOrder()" class="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-4 rounded-full flex items-center justify-center shadow-lg transition-all pointer-events-none opacity-50">
@@ -234,10 +239,15 @@
         }
     };
 
-    // 6. Create Staff Order
+    // 6. Create Staff Dine-In Order (idempotent, issues single chef ticket)
+    let staffOrderSubmitting = false;
+    let staffOrderIdemKey = null;
     window.createStaffOrder = async function() {
+        if (staffOrderSubmitting) return;
         const tableSelect = document.getElementById('staff-table-select');
-        const tableNumber = tableSelect ? tableSelect.value : null;
+        const notesInput = document.getElementById('staff-prep-notes');
+        const tableNumber = tableSelect ? tableSelect.value.trim() : '';
+        const preparationNotes = notesInput ? notesInput.value.trim() : '';
 
         // 1. Missing Table Warning
         if (!tableNumber) {
@@ -245,25 +255,24 @@
                 title: 'Table Required',
                 text: "Please select a Table Number first!",
                 icon: 'warning',
-                confirmButtonColor: '#f97316', // Matches your orange theme
+                confirmButtonColor: '#f97316',
                 background: document.documentElement.classList.contains('dark') ? '#1f2937' : '#fff',
                 color: document.documentElement.classList.contains('dark') ? '#fff' : '#000',
                 customClass: { popup: 'rounded-2xl shadow-xl font-sans' }
             }).then(() => {
-                tableSelect.focus();
+                if (tableSelect) tableSelect.focus();
             });
             return;
         }
 
-        // 2. Beautiful Confirmation Dialog
         const confirmResult = await Swal.fire({
-            title: 'Confirm Order?',
-            text: `Send this order to Table ${tableNumber}?`,
+            title: 'Submit Dine-In Order?',
+            text: `Send chef ticket for Table ${tableNumber}?`,
             icon: 'question',
             showCancelButton: true,
-            confirmButtonColor: '#4f46e5', // Matches your indigo submit button
+            confirmButtonColor: '#4f46e5',
             cancelButtonColor: '#ef4444',
-            confirmButtonText: 'Yes, Confirm',
+            confirmButtonText: 'Yes, Send to Kitchen',
             cancelButtonText: 'Cancel',
             background: document.documentElement.classList.contains('dark') ? '#1f2937' : '#fff',
             color: document.documentElement.classList.contains('dark') ? '#fff' : '#000',
@@ -272,11 +281,16 @@
 
         if (!confirmResult.isConfirmed) return;
 
-        // 3. Process the Order
+        staffOrderSubmitting = true;
+        if (!staffOrderIdemKey) {
+            staffOrderIdemKey = (window.crypto && typeof window.crypto.randomUUID === 'function')
+                ? window.crypto.randomUUID()
+                : 'dinein-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
+        }
+
         try {
-            // Show a loading spinner so the user knows it's working
             Swal.fire({
-                title: 'Processing Order...',
+                title: 'Submitting Order...',
                 allowOutsideClick: false,
                 background: document.documentElement.classList.contains('dark') ? '#1f2937' : '#fff',
                 color: document.documentElement.classList.contains('dark') ? '#fff' : '#000',
@@ -291,13 +305,20 @@
                     'Content-Type': 'application/json',
                     'Accept': 'application/json'
                 },
-                body: JSON.stringify({ table_number: tableNumber, payment_method: 'Cash' }) 
+                body: JSON.stringify({
+                    table_number: tableNumber,
+                    preparation_notes: preparationNotes || null,
+                    payment_method: 'Cash',
+                    idempotency_key: staffOrderIdemKey
+                })
             });
 
             const data = await res.json().catch(() => ({}));
             if (res.ok && (data.orderId || data.success)) {
+                staffOrderIdemKey = null;
                 window.location.href = data.redirectUrl || '/admin/orders';
             } else if (res.redirected) {
+                staffOrderIdemKey = null;
                 window.location.href = res.url;
             } else {
                 Swal.fire({
@@ -317,6 +338,8 @@
                 confirmButtonColor: '#ef4444',
                 customClass: { popup: 'rounded-2xl shadow-xl font-sans' }
             });
+        } finally {
+            staffOrderSubmitting = false;
         }
     };
 

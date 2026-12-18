@@ -2,55 +2,126 @@ import { logAuditEvent } from "../middleware/security.js";
 import {
   confirmPaidOrderByCashier,
   updateStaffOrderStatusAtomically,
-  validateStaffOrderMutation,
 } from "../services/paymentWorkflow.js";
+import {
+  getChefTicketForOrder,
+  getCustomerReceiptForOrder,
+  getDineInCheckoutSummary,
+  initiateDineInKhqrPayment,
+  settleDineInCashOrder,
+  verifyDineInKhqrPayment,
+} from "../services/dineInWorkflow.js";
 import { retryPendingTelegramNotifications } from "../services/telegramNotifications.js";
 
-// POST: Process staff counter checkout for Cash or QR (preserves staff counter workflow, blocks online shortcuts)
+// POST /api/staff/checkout/:id
+// Supports Cash (requires explicit confirm_cash_received: true) and order-specific ABA_KHQR/QR
 export const processStaffCheckout = async (req, res) => {
   try {
     const orderId = req.params.id;
-    const { payment_method } = req.body;
+    const { payment_method, confirm_cash_received } = req.body || {};
     const pool = req.pool;
 
-    const orderRes = await pool.query("SELECT * FROM orders WHERE id = $1", [orderId]);
-    if (orderRes.rows.length === 0) {
-      return res.status(404).json({ error: "Order not found" });
-    }
-
-    const order = orderRes.rows[0];
-    const guard = validateStaffOrderMutation(order, {
-      nextPaymentMethod: payment_method,
-      isStaffCheckout: true,
-    });
-    if (!guard.allowed) {
-      return res.status(guard.statusCode).json({ error: guard.error });
-    }
-
     if (payment_method === "Cash") {
-      await pool.query(
-        "UPDATE orders SET status = 'Completed', payment_method = 'Cash', payment_status = 'PAID', paid_at = COALESCE(paid_at, NOW()) WHERE id = $1",
-        [orderId]
-      );
-      await logAuditEvent(pool, {
-        userId: req.user?.id,
-        role: req.user?.role,
-        action: "STAFF_COUNTER_CASH_CHECKOUT",
-        targetType: "ORDER",
-        targetId: orderId,
-        details: { payment_method: "Cash", order_channel: order.order_channel || "counter" },
+      const result = await settleDineInCashOrder({
+        pool,
+        orderId,
+        actor: req.user,
+        confirmCashReceived: confirm_cash_received === true,
         ip: req.ip,
       });
-      return res.json({ success: true, method: "Cash" });
-    } else if (payment_method === "QR") {
-      await pool.query("UPDATE orders SET payment_method = 'QR' WHERE id = $1", [orderId]);
-      return res.json({ success: true, method: "QR", redirectUrl: `/payment/${orderId}` });
-    } else {
-      return res.status(400).json({ error: "Invalid payment method" });
+      if (!result.ok) {
+        return res.status(result.statusCode).json({
+          error: result.error,
+          ...(result.code ? { code: result.code } : {}),
+          ...(result.receipt ? { receipt: result.receipt } : {}),
+        });
+      }
+      return res.status(200).json(result.payload);
     }
+
+    if (payment_method === "QR" || payment_method === "ABA_KHQR") {
+      const result = await initiateDineInKhqrPayment({
+        pool,
+        orderId,
+        actor: req.user,
+        ip: req.ip,
+        env: req.env || process.env,
+        ...(req.abaClient ? { abaClient: req.abaClient } : {}),
+      });
+      if (!result.ok) {
+        return res.status(result.statusCode).json({
+          error: result.error,
+          ...(result.code ? { code: result.code } : {}),
+          ...(result.receipt ? { receipt: result.receipt } : {}),
+        });
+      }
+      return res.status(result.statusCode).json(result.payload);
+    }
+
+    return res.status(400).json({ error: "Invalid payment method" });
   } catch (err) {
     console.error("Checkout Error:", err);
     return res.status(500).json({ error: "Server Error" });
+  }
+};
+
+// GET /api/staff/orders/:id/checkout-summary
+export const getStaffCheckoutSummaryApi = async (req, res) => {
+  try {
+    const result = await getDineInCheckoutSummary({
+      pool: req.pool,
+      orderId: req.params.id,
+      actor: req.user,
+    });
+    if (!result.ok) {
+      return res.status(result.statusCode).json({ error: result.error, ...(result.code ? { code: result.code } : {}) });
+    }
+    return res.status(200).json({ success: true, ...result.summary });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+};
+
+// POST /api/staff/orders/:id/verify-khqr
+export const verifyDineInKhqrApi = async (req, res) => {
+  try {
+    const result = await verifyDineInKhqrPayment({
+      pool: req.pool,
+      orderId: req.params.id,
+      actor: req.user,
+      ip: req.ip,
+      env: req.env || process.env,
+      ...(req.abaClient ? { abaClient: req.abaClient } : {}),
+    });
+    return res.status(result.statusCode).json(result.payload);
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+};
+
+// GET /api/admin/orders/:id/chef-ticket
+export const getOrderChefTicketApi = async (req, res) => {
+  try {
+    const result = await getChefTicketForOrder({ pool: req.pool, orderId: req.params.id });
+    if (!result.ok) {
+      return res.status(result.statusCode).json({ error: result.error });
+    }
+    return res.status(200).json({ success: true, chefTicket: result.chefTicket });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+};
+
+// GET /api/admin/orders/:id/receipt
+export const getOrderReceiptApi = async (req, res) => {
+  try {
+    const result = await getCustomerReceiptForOrder({ pool: req.pool, orderId: req.params.id });
+    if (!result.ok) {
+      return res.status(result.statusCode).json({ error: result.error });
+    }
+    return res.status(200).json({ success: true, receipt: result.receipt });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
   }
 };
 

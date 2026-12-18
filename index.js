@@ -28,7 +28,13 @@ import {
   verifyOrderPayment,
   handleAbaCallback,
 } from "./controllers/paymentController.js";
-import { processStaffCheckout } from "./controllers/orderController.js";
+import {
+  processStaffCheckout,
+  getStaffCheckoutSummaryApi,
+  verifyDineInKhqrApi,
+  getOrderChefTicketApi,
+  getOrderReceiptApi,
+} from "./controllers/orderController.js";
 import {
   renderTelegramMiniApp,
   handleTelegramWebhook,
@@ -133,6 +139,30 @@ app.post(
   checkAuthenticated,
   checkRole(["manager", "admin", "store_manager", "staff", "cashier"]),
   processStaffCheckout
+);
+app.get(
+  "/api/staff/orders/:id/checkout-summary",
+  checkAuthenticated,
+  checkRole(["manager", "admin", "store_manager", "staff", "cashier"]),
+  getStaffCheckoutSummaryApi
+);
+app.post(
+  "/api/staff/orders/:id/verify-khqr",
+  checkAuthenticated,
+  checkRole(["manager", "admin", "store_manager", "staff", "cashier"]),
+  verifyDineInKhqrApi
+);
+app.get(
+  "/api/admin/orders/:id/chef-ticket",
+  checkAuthenticated,
+  checkRole(["manager", "admin", "store_manager", "staff", "cashier"]),
+  getOrderChefTicketApi
+);
+app.get(
+  "/api/admin/orders/:id/receipt",
+  checkAuthenticated,
+  checkRole(["manager", "admin", "store_manager", "staff", "cashier"]),
+  getOrderReceiptApi
 );
 
 // PAYMENT ROUTES (VERIFIED ABA PAYWAY KHQR)

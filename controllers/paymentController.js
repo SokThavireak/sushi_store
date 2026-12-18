@@ -8,6 +8,7 @@ import {
   serializePaymentForClient,
   verifyOnlineOrderPayment,
 } from "../services/paymentWorkflow.js";
+import { verifyDineInKhqrPayment } from "../services/dineInWorkflow.js";
 
 /**
  * GET /payment/:id
@@ -197,14 +198,26 @@ export const handleAbaCallback = async (req, res) => {
     }
 
     const { order_id } = txRes.rows[0];
-    const result = await verifyOnlineOrderPayment({
-      pool,
-      orderId: order_id,
-      tranId,
-      actor: { id: "aba-callback", role: "system" },
-      ip: req.ip,
-      ...(req.abaClient ? { abaClient: req.abaClient } : {}),
-    });
+    const orderLookup = await pool.query("SELECT * FROM orders WHERE id = $1", [order_id]);
+    const isDineIn = orderLookup.rows[0] && String(orderLookup.rows[0].order_channel || "").toLowerCase() === "counter";
+
+    const result = isDineIn
+      ? await verifyDineInKhqrPayment({
+          pool,
+          orderId: order_id,
+          tranId,
+          actor: { id: "aba-callback", role: "system" },
+          ip: req.ip,
+          ...(req.abaClient ? { abaClient: req.abaClient } : {}),
+        })
+      : await verifyOnlineOrderPayment({
+          pool,
+          orderId: order_id,
+          tranId,
+          actor: { id: "aba-callback", role: "system" },
+          ip: req.ip,
+          ...(req.abaClient ? { abaClient: req.abaClient } : {}),
+        });
 
     return res.status(200).json({
       received: true,

@@ -483,15 +483,28 @@ function createIsolatedFixtureDb() {
         return { rows: [order], rowCount: 1 };
       }
 
-      // Staff counter cash checkout
-      if (upper.startsWith("UPDATE ORDERS SET STATUS = 'COMPLETED', PAYMENT_METHOD = 'CASH'")) {
-        const order = working.orders.find((o) => String(o.id) === String(params[0]));
+      // Staff counter cash checkout (keeps kitchen progress status separate from payment status)
+      if (
+        upper.startsWith("UPDATE ORDERS SET STATUS = 'COMPLETED', PAYMENT_METHOD = 'CASH'") ||
+        upper.startsWith("UPDATE ORDERS SET PAYMENT_METHOD = 'CASH', PAYMENT_STATUS = 'PAID'")
+      ) {
+        const order = working.orders.find((o) => String(o.id) === String(params[0]) && o.payment_status !== "PAID");
         if (!order) return { rows: [], rowCount: 0 };
-        order.status = "Completed";
         order.payment_method = "Cash";
         order.payment_status = "PAID";
-        order.paid_at = new Date();
+        order.paid_at = order.paid_at || new Date();
         return { rows: [order], rowCount: 1 };
+      }
+
+      if (upper.startsWith("SELECT * FROM PAYMENT_TRANSACTIONS WHERE ORDER_ID = $1 AND STATUS = 'APPROVED'")) {
+        const rows = working.payment_transactions.filter(
+          (t) => String(t.order_id) === String(params[0]) && t.status === "APPROVED"
+        );
+        return { rows: rows.slice(-1), rowCount: Math.min(1, rows.length) };
+      }
+
+      if (upper.startsWith("INSERT INTO CHEF_TICKETS") || upper.startsWith("INSERT INTO CUSTOMER_RECEIPTS") || upper.startsWith("SELECT OI.PRODUCT_ID")) {
+        return { rows: [], rowCount: 0 };
       }
 
       // Audit logs (no-op in fixture)
@@ -770,7 +783,7 @@ test("AC1: Online checkout rejects Cash/alternate methods, preserves staff count
   await processStaffCheckout(
     {
       params: { id: counterRes.payload.orderId },
-      body: { payment_method: "Cash" },
+      body: { payment_method: "Cash", confirm_cash_received: true },
       user: staff,
       pool: db,
       ip: "127.0.0.1",

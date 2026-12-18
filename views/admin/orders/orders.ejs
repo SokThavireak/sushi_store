@@ -268,11 +268,26 @@
                         <span class="px-2.5 py-1 bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 rounded text-[11px] font-bold">
                             Online · Verified Paid
                         </span>
-                    <% } else if (order.status !== 'Completed' && order.status !== 'Cancelled' && order.status !== 'Refunded') { %>
-                        <button type="button" onclick="checkoutOrder('<%= order.id %>', '<%= order.total_price %>')" 
-                                class="px-3 py-1.5 bg-emerald-500 hover:bg-emerald-600 text-white rounded-lg text-xs font-bold transition shadow-sm flex items-center gap-1">
-                            <i class="fa-solid fa-cash-register"></i> Pay
+                    <% } else { %>
+                        <button type="button" onclick="viewChefTicket('<%= order.id %>')" class="px-2.5 py-1.5 bg-gray-100 dark:bg-gray-800 hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 rounded-lg text-xs font-bold transition">
+                            <i class="fa-solid fa-fire-burner mr-1"></i> Ticket
                         </button>
+                        <% if (String(order.payment_status || '').toUpperCase() === 'PAID') { %>
+                            <span class="px-2.5 py-1 bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 rounded text-[11px] font-bold">
+                                Paid · <%= order.payment_method %>
+                            </span>
+                            <button type="button" onclick="viewCustomerReceipt('<%= order.id %>')" class="px-2.5 py-1.5 bg-indigo-50 dark:bg-indigo-900/30 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 rounded-lg text-xs font-bold transition">
+                                <i class="fa-solid fa-receipt mr-1"></i> Receipt
+                            </button>
+                        <% } else if (order.status !== 'Cancelled' && order.status !== 'Refunded') { %>
+                            <span class="px-2 py-1 bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300 rounded text-[11px] font-bold">
+                                <%= order.payment_status || 'UNPAID' %>
+                            </span>
+                            <button type="button" onclick="checkoutOrder('<%= order.id %>', '<%= order.total_price %>')" 
+                                    class="px-3 py-1.5 bg-emerald-500 hover:bg-emerald-600 text-white rounded-lg text-xs font-bold transition shadow-sm flex items-center gap-1">
+                                <i class="fa-solid fa-cash-register"></i> Checkout
+                            </button>
+                        <% } %>
                     <% } %>
                     <% if (order.status === 'Cancel Requested') { %>
                         <form action="/admin/orders/handle-request/<%= order.id %>" method="POST" class="flex gap-1" onsubmit="return confirmAction(event, 'Approve Cancel Request?')">
@@ -495,19 +510,107 @@
         }
     });
 
-    // 5. STAFF POS CHECKOUT LOGIC
+    // 5. STAFF DINE-IN CHECKOUT, CHEF TICKET & RECEIPT LOGIC
+    let activeKhqrPollTimer = null;
+
+    function stopKhqrPoll() {
+        if (activeKhqrPollTimer) {
+            clearInterval(activeKhqrPollTimer);
+            activeKhqrPollTimer = null;
+        }
+    }
+
+    async function viewChefTicket(orderId) {
+        try {
+            const res = await fetch(`/api/admin/orders/${orderId}/chef-ticket`, { headers: { Accept: 'application/json' } });
+            const data = await res.json();
+            if (!res.ok || !data.chefTicket) {
+                Swal.fire('Chef Ticket', data.error || 'No chef ticket found for this order.', 'info');
+                return;
+            }
+            const t = data.chefTicket;
+            const itemsList = (t.items || []).map(i => `<li><strong>${i.quantity}x</strong> ${i.name}</li>`).join('');
+            const notesHtml = t.preparationNotes ? `<p class="mt-2 text-xs text-amber-600"><strong>Notes:</strong> ${t.preparationNotes}</p>` : '';
+            Swal.fire({
+                title: `Chef Ticket ${t.ticketNumber}`,
+                html: `<div class="text-left text-sm space-y-1">
+                    <p><strong>Branch:</strong> ${t.branch || 'Main Branch'}</p>
+                    <p><strong>Table:</strong> ${t.tableNumber} · <strong>Order:</strong> #${t.orderId}</p>
+                    <hr class="my-2" />
+                    <ul class="list-disc pl-5 space-y-1">${itemsList}</ul>
+                    ${notesHtml}
+                </div>`,
+                confirmButtonText: 'Close',
+                background: document.documentElement.classList.contains('dark') ? '#111827' : '#fff',
+                color: document.documentElement.classList.contains('dark') ? '#fff' : '#000',
+            });
+        } catch (err) {
+            Swal.fire('Error', 'Unable to load chef ticket.', 'error');
+        }
+    }
+
+    async function viewCustomerReceipt(orderId) {
+        try {
+            const res = await fetch(`/api/admin/orders/${orderId}/receipt`, { headers: { Accept: 'application/json' } });
+            const data = await res.json();
+            if (!res.ok || !data.receipt) {
+                Swal.fire('Receipt', data.error || 'Receipt not available yet.', 'info');
+                return;
+            }
+            const r = data.receipt;
+            const itemsList = (r.items || []).map(i => `<li>${i.quantity}x ${i.name} — $${Number(i.lineTotal).toFixed(2)}</li>`).join('');
+            Swal.fire({
+                title: `Receipt ${r.receiptNumber}${r.reprint ? ' (Reprint)' : ''}`,
+                html: `<div class="text-left text-sm space-y-1">
+                    <p><strong>Branch:</strong> ${r.branch || 'Murakami'} · <strong>Table:</strong> ${r.tableNumber || 'N/A'}</p>
+                    <p><strong>Order:</strong> #${r.orderId} · <strong>Method:</strong> ${r.paymentMethod}</p>
+                    ${r.tranId ? `<p><strong>ABA Ref:</strong> ${r.tranId}</p>` : ''}
+                    <hr class="my-2" />
+                    <ul class="list-disc pl-5 space-y-1">${itemsList}</ul>
+                    <hr class="my-2" />
+                    <p class="text-base font-bold">Total Paid: $${r.totalAmount} ${r.currency}</p>
+                </div>`,
+                confirmButtonText: 'Close',
+                background: document.documentElement.classList.contains('dark') ? '#111827' : '#fff',
+                color: document.documentElement.classList.contains('dark') ? '#fff' : '#000',
+            });
+        } catch (err) {
+            Swal.fire('Error', 'Unable to load customer receipt.', 'error');
+        }
+    }
+
     async function checkoutOrder(orderId, amount) {
+        stopKhqrPoll();
+        let summaryHtml = `<p class="text-sm">Total Amount Due: <strong>$${Number(amount).toFixed(2)} USD</strong></p>`;
+        let tableLabel = `Order #${orderId}`;
+        try {
+            const sRes = await fetch(`/api/staff/orders/${orderId}/checkout-summary`, { headers: { Accept: 'application/json' } });
+            const sData = await sRes.json();
+            if (sRes.ok) {
+                tableLabel = `Table ${sData.tableNumber || 'N/A'} · Order #${orderId}`;
+                const rows = (sData.items || []).map(i => `<li>${i.quantity}x ${i.name} — $${Number(i.lineTotal).toFixed(2)}</li>`).join('');
+                summaryHtml = `<div class="text-left text-sm space-y-2">
+                    <p><strong>Branch:</strong> ${sData.branch || 'Main'} · <strong>Kitchen:</strong> ${sData.orderStatus}</p>
+                    <ul class="list-disc pl-5 space-y-1">${rows}</ul>
+                    <p class="text-base font-bold pt-2 border-t">Server Total: $${sData.totalAmount} ${sData.currency}</p>
+                    ${sData.pendingPayment ? `<p class="text-xs text-amber-600">Pending ABA KHQR Ref: ${sData.pendingPayment.tranId}</p>` : ''}
+                </div>`;
+            }
+        } catch {
+            // Fall back to basic summary
+        }
+
         const result = await Swal.fire({
-            title: `Checkout Order #${orderId}`,
-            text: `Total Amount to Pay: $${Number(amount).toFixed(2)}`,
+            title: `Checkout ${tableLabel}`,
+            html: summaryHtml,
             icon: 'info',
             showCancelButton: true,
             showDenyButton: true,
-            confirmButtonColor: '#10b981', // Emerald Green for Cash
-            denyButtonColor: '#ef4444',    // Red for ABA PayWay
-            cancelButtonColor: '#6b7280',  // Gray for Cancel
+            confirmButtonColor: '#10b981',
+            denyButtonColor: '#ef4444',
+            cancelButtonColor: '#6b7280',
             confirmButtonText: '<i class="fa-solid fa-money-bill-wave"></i> Cash',
-            denyButtonText: '<i class="fa-solid fa-qrcode"></i> ABA QR',
+            denyButtonText: '<i class="fa-solid fa-qrcode"></i> ABA KHQR',
             cancelButtonText: 'Cancel',
             background: document.documentElement.classList.contains('dark') ? '#111827' : '#fff',
             color: document.documentElement.classList.contains('dark') ? '#fff' : '#000',
@@ -515,13 +618,27 @@
         });
 
         if (result.isConfirmed) {
-            processPayment(orderId, 'Cash');
+            const cashConfirm = await Swal.fire({
+                title: 'Confirm Cash Received',
+                text: `Confirm you have received $${Number(amount).toFixed(2)} USD in cash for ${tableLabel}?`,
+                icon: 'question',
+                showCancelButton: true,
+                confirmButtonColor: '#10b981',
+                confirmButtonText: 'Confirm cash received',
+                cancelButtonText: 'Back',
+                background: document.documentElement.classList.contains('dark') ? '#111827' : '#fff',
+                color: document.documentElement.classList.contains('dark') ? '#fff' : '#000',
+            });
+            if (cashConfirm.isConfirmed) {
+                processPayment(orderId, 'Cash', true);
+            }
         } else if (result.isDenied) {
-            processPayment(orderId, 'QR');
+            processPayment(orderId, 'ABA_KHQR', false);
         }
     }
 
-    async function processPayment(orderId, method) {
+    async function processPayment(orderId, method, confirmCashReceived = false) {
+        stopKhqrPoll();
         Swal.fire({
             title: 'Processing...',
             allowOutsideClick: false,
@@ -533,31 +650,72 @@
         try {
             const res = await fetch(`/api/staff/checkout/${orderId}`, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ payment_method: method })
+                headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+                body: JSON.stringify({
+                    payment_method: method,
+                    ...(method === 'Cash' ? { confirm_cash_received: confirmCashReceived } : {})
+                })
             });
             const data = await res.json();
 
-            if (data.success) {
-                if (data.method === 'QR') {
-                    // Redirect to ABA QR Page
-                    window.location.href = data.redirectUrl;
-                } else {
-                    // Success for Cash
+            if (res.ok && data.success) {
+                if (data.method === 'ABA_KHQR' && data.payment) {
+                    const qrImg = data.payment.qrImage ? `<img src="${data.payment.qrImage}" alt="ABA KHQR" class="w-56 h-56 mx-auto my-3 border p-2 bg-white" />` : '';
                     Swal.fire({
-                        title: 'Paid!',
-                        text: 'Order completed successfully with Cash.',
+                        title: `ABA KHQR · Order #${orderId}`,
+                        html: `<div class="text-center text-sm space-y-2">
+                            <p class="font-mono text-xs">Ref: ${data.payment.tranId}${data.reused ? ' (Recovered)' : ''}</p>
+                            ${qrImg}
+                            <p id="cashier-khqr-status" class="text-xs text-amber-600">Waiting for verified ABA PayWay confirmation...</p>
+                        </div>`,
+                        showConfirmButton: false,
+                        showCancelButton: true,
+                        cancelButtonText: 'Close',
+                        background: document.documentElement.classList.contains('dark') ? '#111827' : '#fff',
+                        color: document.documentElement.classList.contains('dark') ? '#fff' : '#000',
+                        willClose: () => stopKhqrPoll(),
+                    });
+
+                    const pollOnce = async () => {
+                        try {
+                            const vRes = await fetch(`/api/staff/orders/${orderId}/verify-khqr`, {
+                                method: 'POST',
+                                headers: { Accept: 'application/json' }
+                            });
+                            const vData = await vRes.json();
+                            if (vRes.ok && vData.paid) {
+                                stopKhqrPoll();
+                                Swal.fire({
+                                    title: 'ABA KHQR Verified!',
+                                    text: `Receipt ${vData.receipt ? vData.receipt.receiptNumber : ''} issued. Kitchen status remains ${vData.orderStatus}.`,
+                                    icon: 'success',
+                                    confirmButtonColor: '#10b981',
+                                }).then(() => window.location.reload());
+                            } else if (vData.uncertain) {
+                                const st = document.getElementById('cashier-khqr-status');
+                                if (st) st.textContent = 'Verification delayed — retrying same reference automatically...';
+                            }
+                        } catch {
+                            // Keep polling on transient network error
+                        }
+                    };
+                    pollOnce();
+                    activeKhqrPollTimer = setInterval(pollOnce, 4000);
+                } else {
+                    Swal.fire({
+                        title: 'Cash Settled!',
+                        text: `Receipt ${data.receipt ? data.receipt.receiptNumber : ''} issued. Kitchen progress (${data.orderStatus}) preserved.`,
                         icon: 'success',
                         confirmButtonColor: '#10b981',
                         background: document.documentElement.classList.contains('dark') ? '#111827' : '#fff',
                         color: document.documentElement.classList.contains('dark') ? '#fff' : '#000',
                         customClass: { popup: 'rounded-2xl shadow-xl font-sans' }
                     }).then(() => {
-                        window.location.reload(); 
+                        window.location.reload();
                     });
                 }
             } else {
-                Swal.fire('Error', data.error || 'Failed to process payment', 'error');
+                Swal.fire('Checkout Notice', data.error || 'Failed to process payment', res.status === 409 ? 'warning' : 'error');
             }
         } catch (err) {
             console.error(err);
