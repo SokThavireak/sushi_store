@@ -9,6 +9,7 @@ import {
   verifyOnlineOrderPayment,
 } from "../services/paymentWorkflow.js";
 import { verifyDineInKhqrPayment } from "../services/dineInWorkflow.js";
+import { getCustomerRefundStatus } from "../services/refundWorkflow.js";
 
 /**
  * GET /payment/:id
@@ -54,6 +55,7 @@ export const renderPaymentPage = async (req, res) => {
     }
 
     const amount = parseFloat(order.total_price).toFixed(2);
+    const refundStatus = await getCustomerRefundStatus(pool, order.id);
 
     return res.render("website/payment", {
       title: "ABA PayWay KHQR Payment",
@@ -62,6 +64,7 @@ export const renderPaymentPage = async (req, res) => {
       amount,
       order,
       payment,
+      refundStatus,
       isOnline: isOnlineOrder(order),
       awaitingConfirmation: isOrderAwaitingCashierConfirmation(order),
       needsReconciliation: isOrderPaidNeedingReconciliation(order),
@@ -113,11 +116,14 @@ export const getOrderPaymentStatus = async (req, res) => {
       }
     }
 
+    const refundStatus = await getCustomerRefundStatus(pool, order.id);
+
     return res.json({
       orderId: order.id,
       orderChannel: order.order_channel || "counter",
       fulfillmentType: order.fulfillment_type || "pickup",
       pickupLocation: order.pickup_location || null,
+      refundStatus,
       deliveryLocation: order.delivery_location || null,
       customerPhone: order.customer_phone || null,
       requestedTimeLocal: order.requested_time_local || null,

@@ -3,7 +3,57 @@ import { callTelegramBotApi, getTelegramConfig } from "./telegramService.js";
 export const NOTIFICATION_TYPES = {
   PAYMENT_RECEIPT: "PAYMENT_RECEIPT",
   STORE_CONFIRMATION: "STORE_CONFIRMATION",
+  REFUND_PENDING: "REFUND_PENDING",
+  REFUND_COMPLETED: "REFUND_COMPLETED",
 };
+
+export function buildRefundPendingMessage(order, refundCase) {
+  const amount = Number(
+    (refundCase && refundCase.amount_owed) || (order && order.total_price) || 0
+  ).toFixed(2);
+  const currency = (refundCase && refundCase.currency) || (order && order.currency) || "USD";
+  const reasonLine =
+    refundCase && refundCase.reason ? `Reason: ${refundCase.reason}` : null;
+  return [
+    `Murakami Sushi — Refund Pending`,
+    `Order #${order.id} (${order.pickup_location || "Murakami Atelier"}) has been cancelled.`,
+    `Your verified payment of $${amount} ${currency} has been recorded and a refund case is now pending with the branch.`,
+    reasonLine,
+    `Do not pay again. You will receive another message once your refund is completed.`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+export function buildRefundCompletedMessage(order, refundCase, payout = null) {
+  const amount = Number(
+    (payout && payout.amount) ||
+      (refundCase && refundCase.refunded_amount) ||
+      (order && order.total_price) ||
+      0
+  ).toFixed(2);
+  const currency =
+    (payout && payout.currency) ||
+    (refundCase && refundCase.currency) ||
+    (order && order.currency) ||
+    "USD";
+  const method =
+    (payout && payout.refund_method) || (refundCase && refundCase.refund_method) || "Bank/Cash";
+  const ref =
+    (payout && payout.confirmation_reference) ||
+    (refundCase && refundCase.confirmation_reference) ||
+    null;
+  return [
+    `Murakami Sushi — Refund Completed`,
+    `Order #${order.id} (${order.pickup_location || "Murakami Atelier"})`,
+    `Refund Amount: $${amount} ${currency}`,
+    `Method: ${method}`,
+    ref ? `Confirmation Ref: ${ref}` : null,
+    `Your refund has been completed and recorded.`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
 
 /**
  * Format the Telegram receipt message sent immediately after server-verified ABA KHQR payment.

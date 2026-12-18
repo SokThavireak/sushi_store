@@ -79,7 +79,11 @@
     <div id="verify-status-box" class="mb-6 p-4 bg-[#181A22] border border-white/10 text-xs text-sand-muted flex items-start gap-3">
       <i id="verify-status-icon" class="fa-solid fa-spinner fa-spin text-gold mt-0.5"></i>
       <span id="verify-status-text">
-        <% if (isPaidReconciliation) { %>
+        <% if (typeof refundStatus !== 'undefined' && refundStatus && refundStatus.status === 'COMPLETED') { %>
+          Refund completed: $<%= refundStatus.refundedAmount %> <%= refundStatus.currency %> via <%= refundStatus.refundMethod || 'Bank/Cash' %><% if (refundStatus.confirmationReference) { %> (Ref: <%= refundStatus.confirmationReference %>)<% } %>.
+        <% } else if (typeof refundStatus !== 'undefined' && refundStatus && refundStatus.status === 'PENDING') { %>
+          Refund pending: Your verified payment of $<%= refundStatus.amountOwed %> <%= refundStatus.currency %> is recorded and queued with the branch for refund. Do not pay again.
+        <% } else if (isPaidReconciliation) { %>
           Payment received and recorded by ABA PayWay, but this order was cancelled and was not released to the kitchen. Do not pay again — please contact staff for reconciliation.
         <% } else if (isAwaitingConfirmation) { %>
           Payment verified by ABA PayWay! Your order is in the branch cashier queue awaiting store confirmation.

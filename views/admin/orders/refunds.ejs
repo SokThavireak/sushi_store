@@ -1,0 +1,107 @@
+<div class="mb-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
+  <div>
+    <div class="flex items-center gap-2.5">
+      <h1 class="text-2xl font-bold text-gray-800 dark:text-white flex items-center gap-2">
+        <i class="fa-solid fa-rotate-left text-amber-500"></i>
+        Branch Refund Queue
+      </h1>
+      <span class="text-xs font-bold bg-indigo-100 dark:bg-indigo-900/40 text-indigo-700 dark:text-indigo-300 px-2.5 py-1 rounded-full">
+        <i class="fa-solid fa-store mr-1"></i>
+        <%= (typeof branchScopeName !== 'undefined' && branchScopeName) ? branchScopeName : 'All Branches' %>
+      </span>
+    </div>
+    <p class="text-xs text-gray-500 dark:text-gray-400 mt-1">
+      ABA automated refund execution is unavailable in this integration. External bank refunds require a bank confirmation reference and evidence note; cash refunds require a cash drawer ID.
+    </p>
+  </div>
+
+  <div class="flex flex-wrap items-center gap-2">
+    <span class="text-xs font-bold px-3 py-1 rounded-full bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300">
+      Pending: <%= summary.pendingCount %> ($<%= summary.pendingAmount %>)
+    </span>
+    <span class="text-xs font-bold px-3 py-1 rounded-full bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300">
+      Completed: <%= summary.completedCount %> ($<%= summary.completedAmount %>)
+    </span>
+    <a href="/admin/orders" class="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-bold transition shadow-sm">
+      <i class="fa-solid fa-arrow-left mr-1"></i> Branch Queue
+    </a>
+  </div>
+</div>
+
+<div class="bg-white dark:bg-gray-900/95 rounded-2xl border border-gray-100 dark:border-gray-700 shadow-sm overflow-hidden">
+  <div class="overflow-x-auto">
+    <table class="w-full text-left border-collapse">
+      <thead class="bg-gray-50 dark:bg-gray-900 text-gray-500 dark:text-gray-400 text-xs uppercase tracking-wider">
+        <tr>
+          <th class="p-4">Order</th>
+          <th class="p-4">Branch & Payment</th>
+          <th class="p-4">Amount Owed</th>
+          <th class="p-4">Reason</th>
+          <th class="p-4">Responsible</th>
+          <th class="p-4">Status</th>
+          <th class="p-4 text-right">Action / Reference</th>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-gray-100 dark:divide-gray-800 text-sm">
+        <% if (refundCases && refundCases.length > 0) { %>
+          <% refundCases.forEach(rc => { %>
+            <tr data-refund-case-id="<%= rc.id %>" data-order-id="<%= rc.orderId %>" data-refund-status="<%= rc.status %>" class="hover:bg-gray-50/70 dark:hover:bg-gray-800/40">
+              <td class="p-4 font-mono font-bold text-gray-800 dark:text-white">
+                #<%= rc.orderId %>
+                <span class="block text-[11px] font-normal text-gray-400">Case #<%= rc.id %></span>
+              </td>
+              <td class="p-4">
+                <div class="font-semibold text-gray-800 dark:text-gray-200"><%= rc.branch %></div>
+                <div class="text-xs text-gray-500 dark:text-gray-400">
+                  <%= rc.originalPaymentMethod %><% if (rc.originalTranId) { %> · <span class="font-mono"><%= rc.originalTranId %></span><% } %>
+                </div>
+              </td>
+              <td class="p-4">
+                <div class="font-bold text-gray-900 dark:text-white">$<%= rc.amountOwed %> <%= rc.currency %></div>
+                <div class="text-[11px] text-gray-400">Paid: $<%= rc.originalPaidAmount %></div>
+              </td>
+              <td class="p-4 text-xs text-gray-700 dark:text-gray-300 max-w-xs">
+                <%= rc.reason %>
+              </td>
+              <td class="p-4 text-xs text-gray-600 dark:text-gray-300">
+                <%= rc.responsibleEmail || rc.responsibleUserId || 'System' %>
+                <% if (rc.responsibleRole) { %>
+                  <span class="block text-[10px] uppercase text-gray-400"><%= rc.responsibleRole %></span>
+                <% } %>
+              </td>
+              <td class="p-4">
+                <% if (rc.status === 'COMPLETED') { %>
+                  <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300">
+                    <i class="fa-solid fa-check-circle text-[10px]"></i> Completed
+                  </span>
+                <% } else if (rc.status === 'APPROVED') { %>
+                  <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300">
+                    <i class="fa-solid fa-thumbs-up text-[10px]"></i> Approved
+                  </span>
+                <% } else { %>
+                  <span class="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300">
+                    <i class="fa-solid fa-clock text-[10px]"></i> Refund required
+                  </span>
+                <% } %>
+              </td>
+              <td class="p-4 text-right text-xs">
+                <% if (rc.status === 'COMPLETED') { %>
+                  <div class="font-mono font-bold text-emerald-700 dark:text-emerald-300"><%= rc.confirmationReference %></div>
+                  <div class="text-[11px] text-gray-400">
+                    <%= rc.refundMethod %><% if (rc.cashDrawerId) { %> · Drawer <%= rc.cashDrawerId %><% } %>
+                  </div>
+                <% } else { %>
+                  <span class="text-gray-400">Use API / Manager Portal with evidence</span>
+                <% } %>
+              </td>
+            </tr>
+          <% }) %>
+        <% } else { %>
+          <tr>
+            <td colspan="7" class="p-8 text-center text-gray-500 dark:text-gray-400">No refund cases for this branch.</td>
+          </tr>
+        <% } %>
+      </tbody>
+    </table>
+  </div>
+</div>

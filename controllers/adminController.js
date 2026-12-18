@@ -26,6 +26,14 @@ import {
   getLowStockDashboardData,
   updateMasterStockItem,
 } from "../services/stockAlerts.js";
+import {
+  REFUND_POLICY,
+  approveRefundCase,
+  cancelOrderWithTracking,
+  completeRefundCase,
+  fetchBranchRefundQueue,
+  fetchRefundReportSummary,
+} from "../services/refundWorkflow.js";
 
 const app = express.Router();
 const saltRounds = 10;
@@ -117,8 +125,10 @@ app.get("/admin/reports", checkAuthenticated, checkRole(["manager", "admin", "st
     const ordersRes = await pool.query(`SELECT o.*, u.email FROM orders o LEFT JOIN users u ON o.user_id = u.id WHERE DATE(o.created_at) = $1 AND ${STAFF_VISIBLE_ORDER_SQL} ${locationSql} ORDER BY o.created_at DESC`, dbParams);
     let grossSales = 0, completedCount = 0;
     ordersRes.rows.forEach(o => { if (o.status === "Completed") { grossSales += parseFloat(o.total_price); completedCount++; } });
+    const refundSummary = await fetchRefundReportSummary(pool, { selectedDate, branchScopeName: filterLocationName });
+    const netSalesAfterRefunds = Math.max(0, grossSales - parseFloat(refundSummary.totalRefunded || 0));
 
-    res.render("admin/reports.ejs", { title: "Sales Reports", orders: ordersRes.rows, stats: { grossSales: grossSales.toFixed(2), netProfit: (grossSales * 0.7).toFixed(2), avgOrderValue: completedCount > 0 ? (grossSales / completedCount).toFixed(2) : "0.00", totalTx: ordersRes.rows.length }, selectedDate, locations: allLocationsRes.rows, currentFilter: filterLocationName || "All" });
+    res.render("admin/reports.ejs", { title: "Sales Reports", orders: ordersRes.rows, stats: { grossSales: grossSales.toFixed(2), totalRefunded: refundSummary.totalRefunded, netSalesAfterRefunds: netSalesAfterRefunds.toFixed(2), refundCount: refundSummary.refundCount, pendingRefundCount: refundSummary.pendingRefundCount, netProfit: (netSalesAfterRefunds * 0.7).toFixed(2), avgOrderValue: completedCount > 0 ? (grossSales / completedCount).toFixed(2) : "0.00", totalTx: ordersRes.rows.length }, refundSummary, selectedDate, locations: allLocationsRes.rows, currentFilter: filterLocationName || "All" });
   } catch (err) { res.status(500).send("Server Error"); }
 });
 
@@ -156,6 +166,92 @@ app.get("/api/admin/kitchen", checkAuthenticated, checkRole(["manager", "admin",
     const db = req.pool || pool;
     const { tickets, locations, branchScopeName } = await fetchBranchChefTickets(db, req.query, req.user);
     res.json({ tickets, locations, branchScopeName });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.get("/admin/refunds", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "cashier"]), async (req, res) => {
+  try {
+    const db = req.pool || pool;
+    const { refundCases, locations, branchScopeName, summary } = await fetchBranchRefundQueue(db, req.query, req.user);
+    res.render("admin/orders/refunds", {
+      title: "Refund Tracking Queue",
+      refundCases,
+      locations,
+      branchScopeName,
+      summary,
+      policy: REFUND_POLICY,
+      query: req.query,
+    });
+  } catch (err) { res.status(500).send("Server Error"); }
+});
+
+app.get("/api/admin/refunds", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "cashier"]), async (req, res) => {
+  try {
+    const db = req.pool || pool;
+    const data = await fetchBranchRefundQueue(db, req.query, req.user);
+    res.json({ ...data, policy: REFUND_POLICY });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post("/api/admin/orders/:id/cancel", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff", "cashier"]), async (req, res) => {
+  try {
+    const db = req.pool || pool;
+    const result = await cancelOrderWithTracking({
+      pool: db,
+      orderId: req.params.id,
+      actor: req.user,
+      reason: req.body.reason,
+      ip: req.ip,
+      env: req.env || process.env,
+      ...(req.fetchImpl ? { fetchImpl: req.fetchImpl } : {}),
+    });
+    if (!result.ok) {
+      return res.status(result.statusCode).json({ error: result.error, ...(result.code ? { code: result.code } : {}) });
+    }
+    res.status(200).json({ success: true, ...result });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post("/api/admin/refunds/:id/approve", checkAuthenticated, checkRole(["manager", "admin", "store_manager"]), async (req, res) => {
+  try {
+    const db = req.pool || pool;
+    const result = await approveRefundCase({
+      pool: db,
+      refundCaseId: req.params.id,
+      actor: req.user,
+      approvedAmount: req.body.approved_amount,
+      allowPartialOverride: req.body.allow_partial_override === true || req.body.allow_partial_override === "true",
+      ip: req.ip,
+    });
+    if (!result.ok) {
+      return res.status(result.statusCode).json({ error: result.error, ...(result.code ? { code: result.code } : {}) });
+    }
+    res.status(200).json({ success: true, ...result });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post("/api/admin/refunds/:id/complete", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "cashier"]), async (req, res) => {
+  try {
+    const db = req.pool || pool;
+    const result = await completeRefundCase({
+      pool: db,
+      refundCaseId: req.params.id,
+      actor: req.user,
+      amount: req.body.amount,
+      refundMethod: req.body.refund_method,
+      confirmationReference: req.body.confirmation_reference,
+      evidenceNote: req.body.evidence_note,
+      cashDrawerId: req.body.cash_drawer_id,
+      allowPartialOverride: req.body.allow_partial_override === true || req.body.allow_partial_override === "true",
+      idempotencyKey: req.body.idempotency_key || req.headers["x-idempotency-key"] || null,
+      ip: req.ip,
+      env: req.env || process.env,
+      ...(req.fetchImpl ? { fetchImpl: req.fetchImpl } : {}),
+    });
+    if (!result.ok) {
+      return res.status(result.statusCode).json({ error: result.error, ...(result.code ? { code: result.code } : {}) });
+    }
+    res.status(200).json({ success: true, ...result });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -715,15 +811,22 @@ app.get("/api/admin/reports", checkAuthenticated, checkRole(["manager", "admin",
     const ordersRes = await pool.query(`SELECT o.*, u.email FROM orders o LEFT JOIN users u ON o.user_id = u.id WHERE DATE(o.created_at) = $1 AND ${STAFF_VISIBLE_ORDER_SQL} ${locationSql} ORDER BY o.created_at DESC`, dbParams);
     let grossSales = 0, completedCount = 0;
     ordersRes.rows.forEach(o => { if (o.status === "Completed") { grossSales += parseFloat(o.total_price); completedCount++; } });
+    const refundSummary = await fetchRefundReportSummary(pool, { selectedDate, branchScopeName: filterLocationName });
+    const netSalesAfterRefunds = Math.max(0, grossSales - parseFloat(refundSummary.totalRefunded || 0));
 
     res.json({
       orders: ordersRes.rows,
       stats: {
         grossSales: grossSales.toFixed(2),
-        netProfit: (grossSales * 0.7).toFixed(2),
+        totalRefunded: refundSummary.totalRefunded,
+        netSalesAfterRefunds: netSalesAfterRefunds.toFixed(2),
+        refundCount: refundSummary.refundCount,
+        pendingRefundCount: refundSummary.pendingRefundCount,
+        netProfit: (netSalesAfterRefunds * 0.7).toFixed(2),
         avgOrderValue: completedCount > 0 ? (grossSales / completedCount).toFixed(2) : "0.00",
         totalTx: ordersRes.rows.length
       },
+      refundSummary,
       selectedDate,
       locations: allLocationsRes.rows,
       currentFilter: filterLocationName || "All"
