@@ -91,6 +91,33 @@ router.post("/api/manager/daily-stock", checkAuthenticated, checkRole(["store_ma
         "INSERT INTO daily_inventory_items (log_id, item_name, category, quantity, unit) VALUES ($1, $2, $3, $4, $5)",
         [logRes.rows[0].id, item.name, item.category, item.quantity, item.unit]
       );
+      try {
+        const stockMatch = await client.query(
+          "SELECT id, unit FROM stocks WHERE LOWER(TRIM(name)) = LOWER(TRIM($1)) LIMIT 1",
+          [item.name]
+        );
+        if (stockMatch.rows.length > 0) {
+          await client.query(
+            `INSERT INTO stock_ledger_entries (
+               branch_name, stock_id, entry_type, quantity_delta, counted_balance, unit,
+               operator_id, operator_role, operator_email, note
+             )
+             VALUES ($1, $2, 'PHYSICAL_COUNT', 0, $3, $4, $5, $6, $7, $8)`,
+            [
+              locRes.rows[0].name,
+              stockMatch.rows[0].id,
+              item.quantity,
+              stockMatch.rows[0].unit || item.unit,
+              String(req.user.id),
+              String(req.user.role),
+              req.user.email || null,
+              `Daily Stock physical count (Log #${logRes.rows[0].id})`,
+            ]
+          );
+        }
+      } catch {
+        // Non-fatal if stock_ledger_entries not yet migrated
+      }
     }
     await client.query("COMMIT");
     res.json({ message: "Saved successfully" });

@@ -38,6 +38,14 @@ import {
   fetchStaffBranchMenuAvailability,
   setBranchItemAvailability,
 } from "../services/menuAvailability.js";
+import {
+  getBranchReconciledStockBalances,
+  recordMeasuredUsage,
+  recordPhysicalStockCount,
+  recordStockReceipt,
+  recordWasteOrAdjustment,
+  saveMenuItemRecipe,
+} from "../services/stockLedger.js";
 
 const app = express.Router();
 const saltRounds = 10;
@@ -232,6 +240,113 @@ app.patch("/api/admin/menu-availability/:productId", checkAuthenticated, checkRo
       return res.status(result.statusCode).json({ error: result.error, ...(result.code ? { code: result.code } : {}) });
     }
     res.status(200).json({ success: true, ...result });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// SUSHI-OPS-004: Versioned menu recipes & count-anchored stock ledger APIs
+app.put("/api/admin/recipes/:productId", checkAuthenticated, checkRole(["manager", "admin"]), async (req, res) => {
+  try {
+    const db = req.pool || pool;
+    const result = await saveMenuItemRecipe({
+      pool: db,
+      productId: req.params.productId,
+      ingredients: req.body.ingredients,
+      actor: req.user,
+      ip: req.ip,
+    });
+    if (!result.ok) return res.status(result.statusCode).json({ error: result.error, ...(result.code ? { code: result.code } : {}) });
+    res.status(200).json({ success: true, ...result });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post("/api/admin/stock-ledger/count", checkAuthenticated, checkRole(["manager", "admin", "store_manager"]), async (req, res) => {
+  try {
+    const db = req.pool || pool;
+    const result = await recordPhysicalStockCount({
+      pool: db,
+      branchName: req.body.branch_name || req.body.branch,
+      stockId: req.body.stock_id,
+      countedQuantity: req.body.counted_quantity,
+      unit: req.body.unit,
+      actor: req.user,
+      note: req.body.note,
+      ip: req.ip,
+    });
+    if (!result.ok) return res.status(result.statusCode).json({ error: result.error, ...(result.code ? { code: result.code } : {}) });
+    res.status(200).json({ success: true, ...result });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post("/api/admin/stock-ledger/usage", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff"]), async (req, res) => {
+  try {
+    const db = req.pool || pool;
+    const result = await recordMeasuredUsage({
+      pool: db,
+      branchName: req.body.branch_name || req.body.branch,
+      stockId: req.body.stock_id,
+      quantityUsed: req.body.quantity_used,
+      unit: req.body.unit,
+      actor: req.user,
+      note: req.body.note,
+      ip: req.ip,
+    });
+    if (!result.ok) return res.status(result.statusCode).json({ error: result.error, ...(result.code ? { code: result.code } : {}) });
+    res.status(200).json({ success: true, ...result });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post("/api/admin/stock-ledger/receipt", checkAuthenticated, checkRole(["manager", "admin", "store_manager"]), async (req, res) => {
+  try {
+    const db = req.pool || pool;
+    const result = await recordStockReceipt({
+      pool: db,
+      branchName: req.body.branch_name || req.body.branch,
+      stockId: req.body.stock_id,
+      quantityReceived: req.body.quantity_received,
+      unit: req.body.unit,
+      stockRequestId: req.body.stock_request_id,
+      actor: req.user,
+      note: req.body.note,
+      idempotencyKey: req.body.idempotency_key || req.headers["x-idempotency-key"] || null,
+      ip: req.ip,
+    });
+    if (!result.ok) return res.status(result.statusCode).json({ error: result.error, ...(result.code ? { code: result.code } : {}) });
+    res.status(200).json({ success: true, ...result });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post("/api/admin/stock-ledger/waste", checkAuthenticated, checkRole(["manager", "admin", "store_manager", "staff"]), async (req, res) => {
+  try {
+    const db = req.pool || pool;
+    const result = await recordWasteOrAdjustment({
+      pool: db,
+      branchName: req.body.branch_name || req.body.branch,
+      stockId: req.body.stock_id,
+      entryType: req.body.entry_type || "WASTE",
+      quantityDelta: req.body.quantity_delta,
+      unit: req.body.unit,
+      orderId: req.body.order_id,
+      actor: req.user,
+      reason: req.body.reason,
+      ip: req.ip,
+    });
+    if (!result.ok) return res.status(result.statusCode).json({ error: result.error, ...(result.code ? { code: result.code } : {}) });
+    res.status(200).json({ success: true, ...result });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.get("/api/admin/stock-ledger/balances", checkAuthenticated, checkRole(["manager", "admin", "store_manager"]), async (req, res) => {
+  try {
+    const db = req.pool || pool;
+    const locs = await db.query("SELECT * FROM locations ORDER BY name ASC");
+    const branchNames =
+      req.user.role === "store_manager" && req.user.assigned_location_id
+        ? locs.rows.filter((l) => String(l.id) === String(req.user.assigned_location_id)).map((l) => l.name)
+        : req.query.branch
+          ? [req.query.branch]
+          : locs.rows.map((l) => l.name);
+    const balances = await getBranchReconciledStockBalances(db, { branchNames });
+    res.json({ balances });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 

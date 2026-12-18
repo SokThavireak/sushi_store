@@ -1,3 +1,5 @@
+import { getBranchReconciledStockBalances } from "./stockLedger.js";
+
 const CATEGORY_ORDER = ["Cook", "Drink", "Supplies", "Packaging"];
 
 export function normalizeKey(value) {
@@ -316,31 +318,53 @@ export async function getLowStockDashboardData({
     });
   }
 
-  const latestRes = await pool.query(
-    `SELECT DISTINCT ON (LOWER(TRIM(dil.location_name)), LOWER(TRIM(dii.item_name)))
-       dil.id AS log_id,
-       dil.location_name,
-       dil.report_date,
-       dil.created_at,
-       dii.item_name,
-       dii.category,
-       dii.quantity,
-       dii.unit
-     FROM daily_inventory_items dii
-     INNER JOIN daily_inventory_logs dil ON dil.id = dii.log_id
-     WHERE dil.location_name = ANY($1::text[])
-     ORDER BY
-       LOWER(TRIM(dil.location_name)),
-       LOWER(TRIM(dii.item_name)),
-       dil.report_date DESC,
-       dil.created_at DESC,
-       dil.id DESC`,
-    [permittedBranches]
+  // Prefer reconciled count-anchored ledger balances (preventing double-deduction with Daily Stock)
+  // and fall back to latest daily_inventory_items for branches/items not yet in stock_ledger_entries.
+  const ledgerBalances = await getBranchReconciledStockBalances(pool, {
+    branchNames: permittedBranches,
+  });
+
+  let dailyBalances = [];
+  try {
+    const latestRes = await pool.query(
+      `SELECT DISTINCT ON (LOWER(TRIM(dil.location_name)), LOWER(TRIM(dii.item_name)))
+         dil.id AS log_id,
+         dil.location_name,
+         dil.report_date,
+         dil.created_at,
+         dii.item_name,
+         dii.category,
+         dii.quantity,
+         dii.unit
+       FROM daily_inventory_items dii
+       INNER JOIN daily_inventory_logs dil ON dil.id = dii.log_id
+       WHERE dil.location_name = ANY($1::text[])
+       ORDER BY
+         LOWER(TRIM(dil.location_name)),
+         LOWER(TRIM(dii.item_name)),
+         dil.report_date DESC,
+         dil.created_at DESC,
+         dil.id DESC`,
+      [permittedBranches]
+    );
+    dailyBalances = latestRes.rows;
+  } catch {
+    dailyBalances = [];
+  }
+
+  const ledgerKeys = new Set(
+    ledgerBalances.map((r) => `${normalizeKey(r.location_name)}::${normalizeKey(r.item_name)}`)
   );
+  const mergedBalances = [
+    ...ledgerBalances,
+    ...dailyBalances.filter(
+      (r) => !ledgerKeys.has(`${normalizeKey(r.location_name)}::${normalizeKey(r.item_name)}`)
+    ),
+  ];
 
   return buildLowStockDashboard({
     masterItems: masterRes.rows,
-    latestBalances: latestRes.rows,
+    latestBalances: mergedBalances,
     permittedBranches,
   });
 }

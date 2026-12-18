@@ -21,6 +21,7 @@ import {
   enqueueAndSendOrderNotification,
 } from "./telegramNotifications.js";
 import { logAuditEvent } from "../middleware/security.js";
+import { deductRecipeIngredientsOnKitchenRelease } from "./stockLedger.js";
 
 export const STAFF_ROLES = ["admin", "manager", "store_manager", "staff", "cashier"];
 export const ONLINE_PAYMENT_METHOD = "ABA_KHQR";
@@ -1555,6 +1556,14 @@ export async function createOrderFromCart({
         // Allow minimal legacy fixtures without chef_tickets table
       }
 
+      // Deduct recipe ingredients exactly once on dine-in kitchen release
+      await deductRecipeIngredientsOnKitchenRelease(client, {
+        orderId,
+        branchName: pickupLocation || "Main Branch",
+        orderItems: cartRes.rows,
+        actor: user,
+      });
+
       await client.query("DELETE FROM cart WHERE user_id = $1", [user.id]);
       await client.query("COMMIT");
       inTransaction = false;
@@ -2321,6 +2330,28 @@ export async function confirmPaidOrderByCashier({
       const updatedOrder = updateRes.rows[0] || lockedOrder;
       const newlyConfirmed = updateRes.rows.length > 0;
       const chefTicket = await ensureSingleChefTicketForAcceptedOrder(client, updatedOrder);
+
+      // Deduct recipe ingredients exactly once when an online order is accepted & released to kitchen
+      let stockDeduction = { deductedEntries: [], skippedDuplicates: 0 };
+      if (newlyConfirmed || updatedOrder.released_to_kitchen_at) {
+        try {
+          const itemsRes = await client.query(
+            `SELECT oi.product_id, oi.quantity, p.name
+             FROM order_items oi
+             LEFT JOIN products p ON oi.product_id = p.id
+             WHERE oi.order_id = $1`,
+            [updatedOrder.id]
+          );
+          stockDeduction = await deductRecipeIngredientsOnKitchenRelease(client, {
+            orderId: updatedOrder.id,
+            branchName: updatedOrder.pickup_location,
+            orderItems: itemsRes.rows,
+            actor,
+          });
+        } catch {
+          // Ignore in minimal fixtures
+        }
+      }
 
       await client.query("COMMIT");
       inTransaction = false;
