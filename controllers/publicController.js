@@ -277,14 +277,22 @@ router.get("/login", (req, res) => {
   if (req.isAuthenticated()) {
     return res.redirect("/");
   }
-  res.render("website/auth", { title: "Login / Register - Murakami Sushi", layout: false });
+  res.render("website/auth", {
+    title: "Member Sign In · Murakami Atelier",
+    layout: false,
+    initialMode: "login",
+  });
 });
 
 router.get("/register", (req, res) => {
   if (req.isAuthenticated()) {
     return res.redirect("/");
   }
-  res.render("website/auth", { title: "Login / Register - Murakami Sushi", layout: false });
+  res.render("website/auth", {
+    title: "Create Account · Murakami Atelier",
+    layout: false,
+    initialMode: "register",
+  });
 });
 
 // Staff Menu Page
