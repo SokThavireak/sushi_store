@@ -10,13 +10,10 @@ export function secureHeaders(req, res, next) {
   const isTelegramMiniApp = reqPath === "/tg" || reqPath === "/telegram";
 
   if (isTelegramMiniApp) {
-    // Telegram Web/Desktop embeds Mini Apps inside an iframe on telegram.org;
-    // omit X-Frame-Options and restrict framing strictly to Telegram origins via CSP.
+    // Telegram Web, Desktop, and Mobile clients embed Mini Apps across multiple
+    // origins/webviews; omit X-Frame-Options on /tg (all /api/tg/* calls still
+    // require server-verified Telegram initData HMAC-SHA256).
     res.removeHeader("X-Frame-Options");
-    res.setHeader(
-      "Content-Security-Policy",
-      "frame-ancestors 'self' https://web.telegram.org https://*.telegram.org https://t.me"
-    );
   } else {
     // Prevent clickjacking on checkout and POS pages
     res.setHeader("X-Frame-Options", "SAMEORIGIN");
