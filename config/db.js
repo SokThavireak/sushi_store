@@ -183,6 +183,29 @@ if (isDemoMode) {
             ON orders (user_id, checkout_fingerprint)
             WHERE order_channel = 'counter' AND checkout_fingerprint IS NOT NULL
         `);
+        await client.query(`
+          ALTER TABLE stocks
+            ADD COLUMN IF NOT EXISTS low_stock_threshold NUMERIC(12, 3) NULL
+        `);
+        await client.query(`
+          ALTER TABLE daily_inventory_items
+            ALTER COLUMN quantity TYPE NUMERIC(12, 3) USING quantity::NUMERIC(12, 3)
+        `);
+        await client.query(`
+          ALTER TABLE stocks
+            ALTER COLUMN quantity TYPE NUMERIC(12, 3) USING quantity::NUMERIC(12, 3)
+        `);
+        await client.query(`
+          ALTER TABLE stock_request_items
+            ALTER COLUMN quantity TYPE NUMERIC(12, 3) USING quantity::NUMERIC(12, 3)
+        `);
+        await client.query(`
+          UPDATE stocks
+          SET low_stock_threshold = 10
+          WHERE LOWER(TRIM(name)) LIKE '%oil%'
+            AND LOWER(TRIM(COALESCE(unit, ''))) IN ('liter', 'litre', 'l', 'liters', 'litres')
+            AND low_stock_threshold IS NULL
+        `);
       } catch (tableErr) {
         // Suppress error if table exists or insufficient permissions
       }

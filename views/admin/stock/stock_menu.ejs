@@ -13,12 +13,25 @@
   <div class="p-6 flex justify-between items-center border-b border-gray-100 dark:border-gray-700 bg-white dark:bg-gray-900/95">
     <div>
       <h3 class="font-bold text-gray-800 dark:text-white text-lg">Master Ingredient List</h3>
-      <p class="text-xs text-gray-500 dark:text-gray-400">Define items available for stock requests</p>
+      <p class="text-xs text-gray-500 dark:text-gray-400">Define items and low-stock alert thresholds in each item's inventory unit</p>
     </div>
     <button onclick="toggleModal('add-modal')" class="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-lg text-sm font-medium transition flex items-center gap-2 shadow-sm">
       <i class="fa-solid fa-plus"></i> Add New Item
     </button>
   </div>
+
+  <% const missingCount = typeof missingThresholdCount !== 'undefined' ? missingThresholdCount : (stocks ? stocks.filter(s => s.low_stock_threshold === null || s.low_stock_threshold === undefined || s.low_stock_threshold === '').length : 0); %>
+  <% if (missingCount > 0) { %>
+    <div class="px-6 py-3 bg-amber-50 dark:bg-amber-900/20 border-b border-amber-200 dark:border-amber-800/60 flex flex-wrap items-center justify-between gap-2" data-missing-thresholds="<%= missingCount %>">
+      <div class="flex items-center gap-2 text-amber-800 dark:text-amber-200 text-xs sm:text-sm font-medium">
+        <i class="fa-solid fa-triangle-exclamation text-amber-600 dark:text-amber-400"></i>
+        <span>
+          <strong><%= missingCount %></strong> <%= missingCount === 1 ? 'item is' : 'items are' %> missing a low-stock threshold. Edit flagged items below to finish setup.
+        </span>
+      </div>
+      <span class="text-[11px] font-semibold text-amber-700 dark:text-amber-300">Recorded zero balances still trigger Out of stock alerts</span>
+    </div>
+  <% } %>
 
   <div class="px-6 py-3 bg-gray-50 dark:bg-gray-900 border-b border-gray-100 dark:border-gray-700 transition-colors">
     <div class="relative">
@@ -85,11 +98,25 @@
 
                         <div>
                             <h4 class="font-bold text-gray-800 dark:text-white text-sm mb-1 truncate"><%= item.name %></h4>
-                            <div class="flex justify-between items-center">
+                            <div class="flex justify-between items-center mb-2">
                                 <span class="text-[10px] uppercase font-bold text-gray-400 dark:text-gray-500 bg-gray-50 dark:bg-gray-700 px-2 py-1 rounded">
                                     <%= item.unit || 'Unit' %>
                                 </span>
                                 <span class="text-xs text-indigo-600 dark:text-indigo-400 font-medium">ID: <%= item.id %></span>
+                            </div>
+                            <div class="pt-2 border-t border-gray-100 dark:border-gray-800 flex items-center justify-between gap-2">
+                                <% const itemHasThreshold = item.low_stock_threshold !== null && item.low_stock_threshold !== undefined && item.low_stock_threshold !== ''; %>
+                                <% if (itemHasThreshold) { %>
+                                  <span class="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-900/30 px-2 py-0.5 rounded-full">
+                                    <i class="fa-solid fa-bell text-[9px]"></i>
+                                    Low at: <%= item.thresholdDisplay || (item.low_stock_threshold + ' ' + (item.unitDisplay || item.unit || '')) %>
+                                  </span>
+                                <% } else { %>
+                                  <span class="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-900/30 px-2 py-0.5 rounded-full" data-threshold-missing="true">
+                                    <i class="fa-solid fa-triangle-exclamation text-[9px]"></i>
+                                    Threshold not set
+                                  </span>
+                                <% } %>
                             </div>
                         </div>
                     </div>
@@ -145,6 +172,12 @@
       </div>
 
       <div>
+          <label class="block text-xs font-bold text-gray-500 dark:text-gray-400 uppercase mb-1">Low-Stock Threshold (in item unit)</label>
+          <input type="number" name="low_stock_threshold" min="0" step="any" placeholder="e.g. 10 or 9.5 (leave blank if not set)"
+                 class="w-full bg-gray-50 dark:bg-gray-700 dark:text-white border border-gray-200 dark:border-gray-600 rounded-lg p-2.5 focus:border-indigo-500 focus:outline-none" />
+      </div>
+
+      <div>
           <label class="block text-xs font-bold text-gray-500 dark:text-gray-400 uppercase mb-1">Image (Optional)</label>
           <input type="file" name="image" class="w-full text-sm text-gray-500 dark:text-gray-400 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-xs file:font-semibold file:bg-indigo-50 dark:file:bg-indigo-900/50 file:text-indigo-700 dark:file:text-indigo-400 hover:file:bg-indigo-100 dark:hover:file:bg-indigo-900/70"/>
       </div>
@@ -192,6 +225,12 @@
             <option value="pack">Pack</option>
           </select>
         </div>
+      </div>
+
+      <div>
+        <label class="block text-xs font-bold text-gray-500 dark:text-gray-400 uppercase mb-1">Low-Stock Threshold (in item unit)</label>
+        <input type="number" id="edit-threshold" min="0" step="any" placeholder="e.g. 10 or 9.5 (leave blank to clear)"
+               class="w-full bg-gray-50 dark:bg-gray-700 dark:text-white border border-gray-200 dark:border-gray-600 rounded-lg p-2.5 focus:border-indigo-500 focus:outline-none" />
       </div>
 
       <div>
@@ -254,6 +293,10 @@
     document.getElementById('edit-name').value = data.name;
     document.getElementById('edit-category').value = data.category;
     document.getElementById('edit-unit').value = data.unit;
+    document.getElementById('edit-threshold').value =
+      data.low_stock_threshold !== null && data.low_stock_threshold !== undefined
+        ? data.low_stock_threshold
+        : '';
     document.getElementById('edit-image-url').value = data.image_url || '';
     toggleModal('edit-modal');
   }
@@ -298,10 +341,12 @@
     });
     if (!result.isConfirmed) return;
     const id = document.getElementById('edit-id').value;
+    const rawThreshold = document.getElementById('edit-threshold').value;
     const data = {
         name: document.getElementById('edit-name').value,
         category: document.getElementById('edit-category').value,
         unit: document.getElementById('edit-unit').value,
+        low_stock_threshold: rawThreshold === '' ? null : rawThreshold,
         image_url: document.getElementById('edit-image-url').value
     };
     try {
@@ -315,7 +360,8 @@
             toggleModal('edit-modal');
             setTimeout(() => window.location.reload(), 1500);
         } else {
-            showNotification("Error updating item", "error");
+            const errData = await res.json().catch(() => ({}));
+            showNotification(errData.error || "Error updating item", "error");
         }
     } catch(err) {
         console.error(err);

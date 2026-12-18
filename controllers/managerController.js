@@ -1,6 +1,7 @@
 import express from "express";
 import pool from "../config/db.js";
 import { checkAuthenticated, checkRole } from "../middleware/auth.js";
+import { parseDecimalQuantity } from "../services/stockAlerts.js";
 
 const router = express.Router();
 
@@ -51,10 +52,45 @@ router.post("/api/manager/daily-stock", checkAuthenticated, checkRole(["store_ma
     const locRes = await client.query("SELECT name FROM locations WHERE id = $1", [locId]);
     if (locRes.rows.length === 0) return res.status(400).json({ error: "Invalid location assigned." });
 
+    const items = Array.isArray(req.body.items) ? req.body.items : [];
+    if (items.length === 0) {
+      return res.status(400).json({ error: "At least one stock item quantity is required." });
+    }
+
+    const validatedItems = [];
+    for (const item of items) {
+      const parsedQty = parseDecimalQuantity(item.quantity, { allowNull: false });
+      if (!parsedQty.ok) {
+        return res.status(400).json({ error: `Invalid quantity for ${item.name || "item"}: ${parsedQty.error}` });
+      }
+      validatedItems.push({
+        name: item.name,
+        category: item.category,
+        unit: item.unit,
+        quantity: parsedQty.value,
+      });
+    }
+
+    const reportDate =
+      typeof req.body.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(req.body.date.trim())
+        ? req.body.date.trim()
+        : null;
+
     await client.query("BEGIN");
-    const logRes = await client.query("INSERT INTO daily_inventory_logs (location_name, user_id, report_date) VALUES ($1, $2, CURRENT_DATE) RETURNING id", [locRes.rows[0].name, req.user.id]);
-    for (const item of req.body.items) {
-      await client.query("INSERT INTO daily_inventory_items (log_id, item_name, category, quantity, unit) VALUES ($1, $2, $3, $4, $5)", [logRes.rows[0].id, item.name, item.category, item.quantity, item.unit]);
+    const logRes = reportDate
+      ? await client.query(
+          "INSERT INTO daily_inventory_logs (location_name, user_id, report_date) VALUES ($1, $2, $3::date) RETURNING id",
+          [locRes.rows[0].name, req.user.id, reportDate]
+        )
+      : await client.query(
+          "INSERT INTO daily_inventory_logs (location_name, user_id, report_date) VALUES ($1, $2, CURRENT_DATE) RETURNING id",
+          [locRes.rows[0].name, req.user.id]
+        );
+    for (const item of validatedItems) {
+      await client.query(
+        "INSERT INTO daily_inventory_items (log_id, item_name, category, quantity, unit) VALUES ($1, $2, $3, $4, $5)",
+        [logRes.rows[0].id, item.name, item.category, item.quantity, item.unit]
+      );
     }
     await client.query("COMMIT");
     res.json({ message: "Saved successfully" });
@@ -114,8 +150,18 @@ router.post("/api/manager/daily-stock/update/:id", checkAuthenticated, checkRole
       return res.status(403).json({ error: "Edit time limit expired or report is locked." });
     }
 
+    const updateItems = Array.isArray(req.body.items) ? req.body.items : [];
+    const validatedUpdates = [];
+    for (const item of updateItems) {
+      const parsedQty = parseDecimalQuantity(item.quantity, { allowNull: false });
+      if (!parsedQty.ok) {
+        return res.status(400).json({ error: `Invalid quantity: ${parsedQty.error}` });
+      }
+      validatedUpdates.push({ id: item.id, quantity: parsedQty.value });
+    }
+
     await client.query("BEGIN");
-    for (const item of (req.body.items || [])) {
+    for (const item of validatedUpdates) {
       await client.query("UPDATE daily_inventory_items SET quantity = $1 WHERE id = $2 AND log_id = $3", [item.quantity, item.id, req.params.id]);
     }
     await client.query("COMMIT");

@@ -18,6 +18,12 @@ import {
   handleAdminOrderRequestApi,
   updateAdminOrderDetailsApi,
 } from "./orderController.js";
+import {
+  annotateMasterStocks,
+  createMasterStockItem,
+  getLowStockDashboardData,
+  updateMasterStockItem,
+} from "../services/stockAlerts.js";
 
 const app = express.Router();
 const saltRounds = 10;
@@ -50,11 +56,39 @@ app.get("/admin/dashboard", checkAuthenticated, checkRole(["manager", "admin", "
     
     const chartRes = await client.query(`SELECT to_char(created_at, 'Mon DD') as day, SUM(total_price) as daily_sales FROM orders WHERE status = 'Completed' AND ${STAFF_VISIBLE_ORDER_UNALIASED_SQL} AND created_at > NOW() - INTERVAL '7 days' ${locationFilterClause} GROUP BY day, created_at ORDER BY created_at ASC`, queryParams);
     const statusRes = await client.query(`SELECT status, COUNT(*) as count FROM orders WHERE ${STAFF_VISIBLE_ORDER_UNALIASED_SQL} ${locationFilterClause} GROUP BY status`, queryParams);
+    const lowStock = await getLowStockDashboardData({
+      pool: client,
+      user: req.user,
+      locations: allLocationsRes.rows,
+      requestedLocation: req.query.location,
+    });
 
     client.release();
-    res.render("admin/dashboard.ejs", { title: "Dashboard", productsCount: productCountRes.rows[0].count, userCount: userCountRes.rows[0].count, ordersCount: orderCountRes.rows[0].count, totalRevenue: parseFloat(revenueRes.rows[0].sum || 0).toFixed(2), chartData: chartRes.rows, statusData: statusRes.rows, locations: allLocationsRes.rows, currentFilter: filterLocationName || "All" });
+    res.render("admin/dashboard.ejs", { title: "Dashboard", productsCount: productCountRes.rows[0].count, userCount: userCountRes.rows[0].count, ordersCount: orderCountRes.rows[0].count, totalRevenue: parseFloat(revenueRes.rows[0].sum || 0).toFixed(2), chartData: chartRes.rows, statusData: statusRes.rows, locations: allLocationsRes.rows, currentFilter: filterLocationName || "All", lowStock });
   } catch (err) {
-    res.render("admin/dashboard.ejs", { title: "Dashboard", productsCount: 0, userCount: 0, ordersCount: 0, totalRevenue: 0, chartData: [], statusData: [], locations: [], currentFilter: "All" });
+    res.render("admin/dashboard.ejs", {
+      title: "Dashboard",
+      productsCount: 0,
+      userCount: 0,
+      ordersCount: 0,
+      totalRevenue: 0,
+      chartData: [],
+      statusData: [],
+      locations: [],
+      currentFilter: "All",
+      lowStock: {
+        groups: [],
+        alerts: [],
+        summary: {
+          totalAlerts: 0,
+          outOfStockCount: 0,
+          lowStockCount: 0,
+          missingThresholdCount: 0,
+          totalMasterItems: 0,
+          permittedBranches: [],
+        },
+      },
+    });
   }
 });
 
@@ -284,21 +318,49 @@ app.put("/admin/orders/update/:id", checkAuthenticated, checkRole(["manager", "a
 app.get("/admin/stock/menu", checkAuthenticated, checkRole(["manager", "admin"]), async (req, res) => {
   try {
     const result = await pool.query("SELECT * FROM stocks ORDER BY category, name ASC");
-    res.render("admin/stock/stock_menu.ejs", { title: "Master Ingredient Menu", stocks: result.rows });
+    const { stocks, missingThresholdCount } = annotateMasterStocks(result.rows);
+    res.render("admin/stock/stock_menu.ejs", {
+      title: "Master Ingredient Menu",
+      stocks,
+      missingThresholdCount,
+    });
   } catch (err) { res.status(500).send("Server Error"); }
 });
 
 app.post("/admin/stock/menu/add", checkAuthenticated, checkRole(["manager", "admin"]), upload.single("image"), async (req, res) => {
   try {
-    await pool.query("INSERT INTO stocks (name, category, unit, image_url, quantity) VALUES ($1, $2, $3, $4, 0)", [req.body.name, req.body.category, req.body.unit, req.file ? getCompressedImageUrl(req.file.path, { width: 800, quality: "auto" }) : ""]);
+    const result = await createMasterStockItem({
+      pool,
+      name: req.body.name,
+      category: req.body.category,
+      unit: req.body.unit,
+      imageUrl: req.file ? getCompressedImageUrl(req.file.path, { width: 800, quality: "auto" }) : "",
+      lowStockThreshold: req.body.low_stock_threshold,
+    });
+    if (!result.ok) {
+      return res.status(result.statusCode).json({ error: result.error });
+    }
     res.redirect("/admin/stock/menu");
-  } catch (err) { res.send(`<script>alert('Error adding item'); window.location.href='/admin/stock/menu';</script>`); }
+  } catch (err) {
+    res.status(500).json({ error: "Error adding item" });
+  }
 });
 
 app.patch("/api/stock/menu/:id", checkAuthenticated, checkRole(["manager", "admin"]), async (req, res) => {
   try {
-    await pool.query("UPDATE stocks SET name=$1, category=$2, unit=$3, image_url=$4 WHERE id=$5", [req.body.name, req.body.category, req.body.unit, req.body.image_url, req.params.id]);
-    res.json({ message: "Updated" });
+    const result = await updateMasterStockItem({
+      pool,
+      id: req.params.id,
+      name: req.body.name,
+      category: req.body.category,
+      unit: req.body.unit,
+      imageUrl: req.body.image_url,
+      lowStockThreshold: req.body.low_stock_threshold,
+    });
+    if (!result.ok) {
+      return res.status(result.statusCode).json({ error: result.error });
+    }
+    res.json({ message: "Updated", stock: result.stock });
   } catch (err) { res.status(500).json({ error: "Error" }); }
 });
 
@@ -573,6 +635,12 @@ app.get("/api/admin/dashboard", checkAuthenticated, checkRole(["manager", "admin
     
     const chartRes = await client.query(`SELECT to_char(created_at, 'Mon DD') as day, SUM(total_price) as daily_sales FROM orders WHERE status = 'Completed' AND ${STAFF_VISIBLE_ORDER_UNALIASED_SQL} AND created_at > NOW() - INTERVAL '7 days' ${locationFilterClause} GROUP BY day, created_at ORDER BY created_at ASC`, queryParams);
     const statusRes = await client.query(`SELECT status, COUNT(*) as count FROM orders WHERE ${STAFF_VISIBLE_ORDER_UNALIASED_SQL} ${locationFilterClause} GROUP BY status`, queryParams);
+    const lowStock = await getLowStockDashboardData({
+      pool: client,
+      user: req.user,
+      locations: allLocationsRes.rows,
+      requestedLocation: req.query.location,
+    });
 
     client.release();
     res.json({
@@ -583,7 +651,8 @@ app.get("/api/admin/dashboard", checkAuthenticated, checkRole(["manager", "admin
       chartData: chartRes.rows,
       statusData: statusRes.rows,
       locations: allLocationsRes.rows,
-      currentFilter: filterLocationName || "All"
+      currentFilter: filterLocationName || "All",
+      lowStock,
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -660,7 +729,8 @@ app.get("/api/admin/orders/edit/:id", checkAuthenticated, checkRole(["manager", 
 app.get("/api/admin/stock/menu", checkAuthenticated, checkRole(["manager", "admin"]), async (req, res) => {
   try {
     const result = await pool.query("SELECT * FROM stocks ORDER BY category, name ASC");
-    res.json({ stocks: result.rows });
+    const { stocks, missingThresholdCount } = annotateMasterStocks(result.rows);
+    res.json({ stocks, missingThresholdCount });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 

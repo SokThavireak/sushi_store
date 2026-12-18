@@ -68,6 +68,114 @@
     </div>
 </div>
 
+<% const stockAlertData = typeof lowStock !== 'undefined' && lowStock ? lowStock : { groups: [], alerts: [], summary: { totalAlerts: 0, outOfStockCount: 0, lowStockCount: 0, missingThresholdCount: 0 } }; %>
+<section id="low-stock-section" class="bg-white dark:bg-gray-900/95 p-6 rounded-2xl border border-gray-100 dark:border-gray-700 shadow-sm mb-8 transition-colors">
+    <div class="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-gray-100 dark:border-gray-800">
+        <div>
+            <div class="flex items-center gap-2">
+                <span class="w-8 h-8 rounded-lg bg-amber-50 dark:bg-amber-900/40 text-amber-600 dark:text-amber-400 flex items-center justify-center">
+                    <i class="fa-solid fa-triangle-exclamation"></i>
+                </span>
+                <h2 class="text-lg font-bold text-gray-800 dark:text-white">Low Stock</h2>
+                <span class="text-xs font-semibold px-2.5 py-0.5 rounded-full bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300">
+                    <%= currentFilter %>
+                </span>
+            </div>
+            <p class="text-xs text-gray-500 dark:text-gray-400 mt-1">
+                Based on latest recorded Daily Stock balances per branch. Pending restock requests do not clear alerts.
+            </p>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+            <span class="inline-flex items-center gap-1.5 text-xs font-bold px-3 py-1 rounded-full bg-red-50 dark:bg-red-900/30 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800/60">
+                <span class="w-2 h-2 rounded-full bg-red-500"></span>
+                Out of stock: <%= stockAlertData.summary.outOfStockCount %>
+            </span>
+            <span class="inline-flex items-center gap-1.5 text-xs font-bold px-3 py-1 rounded-full bg-amber-50 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800/60">
+                <span class="w-2 h-2 rounded-full bg-amber-500"></span>
+                Low stock: <%= stockAlertData.summary.lowStockCount %>
+            </span>
+            <% if ((user.role === 'admin' || user.role === 'manager') && stockAlertData.summary.missingThresholdCount > 0) { %>
+                <a href="/admin/stock/menu" class="inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1 rounded-full bg-indigo-50 dark:bg-indigo-900/30 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 transition">
+                    <i class="fa-solid fa-sliders text-[10px]"></i>
+                    <%= stockAlertData.summary.missingThresholdCount %> missing threshold<%= stockAlertData.summary.missingThresholdCount === 1 ? '' : 's' %>
+                </a>
+            <% } %>
+        </div>
+    </div>
+
+    <% if (stockAlertData.groups && stockAlertData.groups.length > 0) { %>
+        <div class="mt-5 space-y-6">
+            <% stockAlertData.groups.forEach(group => { %>
+                <div class="rounded-xl border border-gray-100 dark:border-gray-800 overflow-hidden" data-low-stock-category="<%= group.category %>">
+                    <div class="px-4 py-2.5 bg-gray-50 dark:bg-gray-800/70 flex items-center justify-between">
+                        <div class="flex items-center gap-2">
+                            <% if (group.category === 'Cook') { %> <i class="fa-solid fa-utensils text-orange-500 text-xs"></i> <% } %>
+                            <% if (group.category === 'Drink') { %> <i class="fa-solid fa-glass-water text-blue-500 text-xs"></i> <% } %>
+                            <% if (group.category === 'Supplies') { %> <i class="fa-solid fa-boxes-stacked text-purple-500 text-xs"></i> <% } %>
+                            <% if (group.category === 'Packaging') { %> <i class="fa-solid fa-box-open text-amber-600 text-xs"></i> <% } %>
+                            <h3 class="text-sm font-bold text-gray-800 dark:text-white"><%= group.category %></h3>
+                        </div>
+                        <span class="text-xs font-medium text-gray-500 dark:text-gray-400">
+                            <%= group.items.length %> alert<%= group.items.length === 1 ? '' : 's' %>
+                        </span>
+                    </div>
+
+                    <div class="overflow-x-auto">
+                        <table class="w-full text-left border-collapse">
+                            <thead>
+                                <tr class="text-[11px] uppercase tracking-wider text-gray-400 dark:text-gray-500 border-b border-gray-100 dark:border-gray-800">
+                                    <th class="py-2.5 px-4 font-bold">Item</th>
+                                    <th class="py-2.5 px-4 font-bold">Branch</th>
+                                    <th class="py-2.5 px-4 font-bold">On-Hand</th>
+                                    <th class="py-2.5 px-4 font-bold">Threshold</th>
+                                    <th class="py-2.5 px-4 font-bold text-right">Status</th>
+                                </tr>
+                            </thead>
+                            <tbody class="divide-y divide-gray-100 dark:divide-gray-800 text-sm">
+                                <% group.items.forEach(alert => { %>
+                                    <tr class="hover:bg-gray-50/70 dark:hover:bg-gray-800/40 transition-colors" data-stock-status="<%= alert.status %>">
+                                        <td class="py-3 px-4 font-semibold text-gray-800 dark:text-gray-100">
+                                            <%= alert.itemName %>
+                                        </td>
+                                        <td class="py-3 px-4 text-gray-600 dark:text-gray-300">
+                                            <%= alert.branchName %>
+                                        </td>
+                                        <td class="py-3 px-4 font-bold <%= alert.status === 'out_of_stock' ? 'text-red-600 dark:text-red-400' : 'text-amber-700 dark:text-amber-300' %>">
+                                            <%= alert.balanceDisplay %>
+                                        </td>
+                                        <td class="py-3 px-4 text-gray-500 dark:text-gray-400">
+                                            <%= alert.thresholdDisplay %>
+                                        </td>
+                                        <td class="py-3 px-4 text-right">
+                                            <% if (alert.status === 'out_of_stock') { %>
+                                                <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold bg-red-100 dark:bg-red-900/40 text-red-700 dark:text-red-300">
+                                                    <i class="fa-solid fa-circle-xmark text-[10px]"></i>
+                                                    Out of stock
+                                                </span>
+                                            <% } else { %>
+                                                <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300">
+                                                    <i class="fa-solid fa-circle-exclamation text-[10px]"></i>
+                                                    Low stock
+                                                </span>
+                                            <% } %>
+                                        </td>
+                                    </tr>
+                                <% }) %>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            <% }) %>
+        </div>
+    <% } else { %>
+        <div class="mt-5 rounded-xl border border-dashed border-gray-200 dark:border-gray-700 p-6 text-center">
+            <p class="text-sm font-medium text-gray-600 dark:text-gray-300">No low-stock or out-of-stock alerts for <%= currentFilter %>.</p>
+            <p class="text-xs text-gray-400 dark:text-gray-500 mt-1">Items without a recorded Daily Stock count are treated as unknown rather than zero.</p>
+        </div>
+    <% } %>
+</section>
+
 <div class="grid grid-cols-1 lg:grid-cols-3 gap-8 mb-8">
     <div class="lg:col-span-2 bg-white dark:bg-gray-900/95 p-6 rounded-2xl border border-gray-100 dark:border-gray-700 shadow-sm transition-colors">
         <div class="flex justify-between items-center mb-6">
