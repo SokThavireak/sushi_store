@@ -5,6 +5,8 @@ import fs from "fs";
 import path from "path";
 import vm from "vm";
 import ejs from "ejs";
+import express from "express";
+import { secureHeaders } from "../middleware/security.js";
 
 import {
   validateTelegramInitData,
@@ -14,6 +16,7 @@ import {
 import { updateStaffOrderStatusAtomically } from "../services/paymentWorkflow.js";
 import {
   handleTelegramWebhook,
+  renderTelegramMiniApp,
   authenticateTelegramCustomer,
   authenticateTelegramSession,
   getTelegramBootstrap,
@@ -25,6 +28,29 @@ import {
   getTelegramOrderStatus,
   verifyTelegramOrderPayment,
 } from "../controllers/telegramController.js";
+
+test("Only the Telegram Mini App can be framed, including its trailing slash URL", async (t) => {
+  const app = express();
+  app.set("view engine", "ejs");
+  app.use(secureHeaders);
+  app.get("/tg", renderTelegramMiniApp);
+  app.use((req, res) => res.send("protected"));
+  const server = app.listen(0, "127.0.0.1");
+  t.after(() => server.close());
+  await new Promise(resolve => server.once("listening", resolve));
+  const base = "http://127.0.0.1:" + server.address().port;
+  for (const url of ["/tg/", "/tg", "/TG?startapp=menu"]) {
+    const response = await fetch(base + url);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("x-frame-options"), null, url);
+    assert.match(response.headers.get("cache-control") || "", /no-store/);
+    assert.match(await response.text(), /Telegram Ordering/);
+  }
+  for (const url of ["/", "/payment/1", "/admin", "/api/tg/cart", "/telegram"]) {
+    const response = await fetch(base + url);
+    assert.equal(response.headers.get("x-frame-options"), "SAMEORIGIN", url);
+  }
+});
 
 const TEST_ENV = {
   BASE_URL: "https://murakami.example.test",

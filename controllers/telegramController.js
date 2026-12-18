@@ -140,6 +140,9 @@ async function loadActiveOnlineOrder(pool, userId) {
  * Render the mobile-first Murakami Telegram Mini App shell.
  */
 export const renderTelegramMiniApp = (req, res) => {
+  // Let Express match the route so /tg and /tg/ share Telegram's framing policy.
+  res.removeHeader("X-Frame-Options");
+  res.setHeader("Cache-Control", "no-store");
   return res.render("telegram/app", {
     title: "Murakami Sushi · Telegram Ordering",
     layout: false,

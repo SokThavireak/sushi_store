@@ -6,18 +6,7 @@ import crypto from "crypto";
  * Protects against Clickjacking, MIME-sniffing, XSS, and Information Leakage.
  */
 export function secureHeaders(req, res, next) {
-  const reqPath = String(req.path || "");
-  const isTelegramMiniApp = reqPath === "/tg" || reqPath === "/telegram";
-
-  if (isTelegramMiniApp) {
-    // Telegram Web, Desktop, and Mobile clients embed Mini Apps across multiple
-    // origins/webviews; omit X-Frame-Options on /tg (all /api/tg/* calls still
-    // require server-verified Telegram initData HMAC-SHA256).
-    res.removeHeader("X-Frame-Options");
-  } else {
-    // Prevent clickjacking on checkout and POS pages
-    res.setHeader("X-Frame-Options", "SAMEORIGIN");
-  }
+  res.setHeader("X-Frame-Options", "SAMEORIGIN");
   
   // Prevent MIME type sniffing
   res.setHeader("X-Content-Type-Options", "nosniff");
