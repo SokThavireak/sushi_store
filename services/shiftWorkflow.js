@@ -309,6 +309,12 @@ async function loadShiftEvents(client, shift, endTime) {
            INNER JOIN orders o ON o.id = pt.order_id
            WHERE o.pickup_location = $1
              AND pt.status = 'APPROVED'
+             AND COALESCE(o.payment_method, '') <> 'Cash'
+             AND o.status NOT IN ('Cancelled', 'Refunded')
+             AND NOT EXISTS (
+               SELECT 1 FROM customer_receipts cr
+               WHERE cr.order_id = o.id AND cr.payment_method = 'Cash'
+             )
              AND pt.verified_at >= $2 AND pt.verified_at <= $3
            ORDER BY pt.verified_at ASC, pt.id ASC`,
           [branch, startTime, endTime]
