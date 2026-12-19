@@ -107,6 +107,87 @@ export function buildStoreConfirmationMessage(order) {
     .join("\n");
 }
 
+function isLegacyMockMissingTableError(err) {
+  return Boolean(
+    err &&
+    !err.code &&
+    typeof err.message === "string" &&
+    /^(Unhandled|Unsupported)\b.*(mock|fixture)/i.test(err.message)
+  );
+}
+
+/**
+ * Persist a Telegram notification intent inside an existing DB transaction (`dbClient`)
+ * or pool. Propagates real PostgreSQL errors so transactional callers roll back atomically.
+ */
+export async function enqueueOrderNotificationIntent(
+  dbClient,
+  { order, notificationType, text }
+) {
+  if (!dbClient || dbClient.isMock || !order) {
+    return { queued: false, skipped: true, row: null, alreadySent: false };
+  }
+
+  let chatId = null;
+  try {
+    const userRes = await dbClient.query(
+      "SELECT telegram_chat_id, telegram_user_id FROM users WHERE id = $1 LIMIT 1",
+      [order.user_id]
+    );
+    if (userRes.rows.length > 0) {
+      chatId = userRes.rows[0].telegram_chat_id || userRes.rows[0].telegram_user_id || null;
+    }
+  } catch (userErr) {
+    if (!isLegacyMockMissingTableError(userErr)) {
+      throw userErr;
+    }
+    chatId = null;
+  }
+
+  let row;
+  try {
+    const inserted = await dbClient.query(
+      `INSERT INTO telegram_notifications (
+         order_id, user_id, telegram_chat_id, notification_type, payload_text, status
+       )
+       VALUES ($1, $2, $3, $4, $5, 'PENDING')
+       ON CONFLICT (order_id, notification_type) DO NOTHING
+       RETURNING *`,
+      [order.id, order.user_id, chatId, notificationType, text]
+    );
+
+    if (inserted.rows.length > 0) {
+      row = inserted.rows[0];
+    } else {
+      const existing = await dbClient.query(
+        "SELECT * FROM telegram_notifications WHERE order_id = $1 AND notification_type = $2 LIMIT 1",
+        [order.id, notificationType]
+      );
+      row = existing.rows[0] || null;
+      if (!row) {
+        return { queued: false, skipped: false, row: null, alreadySent: false };
+      }
+      if (row.status === "SENT") {
+        return { queued: true, skipped: false, row, alreadySent: true };
+      }
+      if (!row.telegram_chat_id && chatId) {
+        await dbClient.query(
+          "UPDATE telegram_notifications SET telegram_chat_id = $1, updated_at = NOW() WHERE id = $2",
+          [chatId, row.id]
+        );
+        row.telegram_chat_id = chatId;
+      }
+    }
+  } catch (dbErr) {
+    if (isLegacyMockMissingTableError(dbErr)) {
+      return { queued: false, skipped: true, row: null, alreadySent: false };
+    }
+    throw dbErr;
+  }
+
+  return { queued: true, skipped: false, row, alreadySent: false };
+}
+
 /**
  * Idempotently enqueue and attempt to send a Telegram order notification.
  * - Uses UNIQUE (order_id, notification_type) so repeated callbacks/clicks never duplicate messages.
@@ -124,60 +205,22 @@ export async function enqueueAndSendOrderNotification({
     return { queued: false, sent: false, skipped: true };
   }
 
-  let chatId = null;
+  let intent;
   try {
-    const userRes = await pool.query(
-      "SELECT telegram_chat_id, telegram_user_id FROM users WHERE id = $1 LIMIT 1",
-      [order.user_id]
-    );
-    if (userRes.rows.length > 0) {
-      chatId = userRes.rows[0].telegram_chat_id || userRes.rows[0].telegram_user_id || null;
-    }
-  } catch {
-    chatId = null;
-  }
-
-  let row;
-  try {
-    const inserted = await pool.query(
-      `INSERT INTO telegram_notifications (
-         order_id, user_id, telegram_chat_id, notification_type, payload_text, status
-       )
-       VALUES ($1, $2, $3, $4, $5, 'PENDING')
-       ON CONFLICT (order_id, notification_type) DO NOTHING
-       RETURNING *`,
-      [order.id, order.user_id, chatId, notificationType, text]
-    );
-
-    if (inserted.rows.length > 0) {
-      row = inserted.rows[0];
-    } else {
-      const existing = await pool.query(
-        "SELECT * FROM telegram_notifications WHERE order_id = $1 AND notification_type = $2 LIMIT 1",
-        [order.id, notificationType]
-      );
-      row = existing.rows[0];
-      if (!row) {
-        return { queued: false, sent: false };
-      }
-      if (row.status === "SENT") {
-        return { queued: true, sent: true, alreadySent: true, notificationId: row.id };
-      }
-      // Refresh chat_id if the customer linked Telegram after initial failure
-      if (!row.telegram_chat_id && chatId) {
-        await pool.query(
-          "UPDATE telegram_notifications SET telegram_chat_id = $1, updated_at = NOW() WHERE id = $2",
-          [chatId, row.id]
-        );
-        row.telegram_chat_id = chatId;
-      }
-    }
+    intent = await enqueueOrderNotificationIntent(pool, { order, notificationType, text });
   } catch (dbErr) {
     console.warn(`[TG_NOTIFY_ENQUEUE_WARN] orderId=${order.id} type=${notificationType} err=${dbErr.message}`);
     return { queued: false, sent: false, error: dbErr.message };
   }
 
-  return attemptNotificationDelivery({ pool, notification: row, env, fetchImpl });
+  if (!intent.queued || !intent.row) {
+    return { queued: false, sent: false, skipped: Boolean(intent.skipped) };
+  }
+  if (intent.alreadySent) {
+    return { queued: true, sent: true, alreadySent: true, notificationId: intent.row.id };
+  }
+
+  return attemptNotificationDelivery({ pool, notification: intent.row, env, fetchImpl });
 }
 
 /**

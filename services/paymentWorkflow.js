@@ -15,11 +15,29 @@ import {
 } from "./branchSchedule.js";
 import {
   NOTIFICATION_TYPES,
+  attemptNotificationDelivery,
   buildPaymentReceiptMessage,
   buildRefundPendingMessage,
   buildStoreConfirmationMessage,
   enqueueAndSendOrderNotification,
+  enqueueOrderNotificationIntent,
 } from "./telegramNotifications.js";
+
+function isLegacyMockMissingTableError(err) {
+  return Boolean(
+    err &&
+    !err.code &&
+    typeof err.message === "string" &&
+    /^(Unhandled|Unsupported)\b.*(mock|fixture)/i.test(err.message)
+  );
+}
+
+async function commitOrThrow(client, label = "transaction") {
+  const res = await client.query("COMMIT");
+  if (res && typeof res.command === "string" && res.command.toUpperCase() !== "COMMIT") {
+    throw new Error(`Expected COMMIT for ${label} but PostgreSQL returned ${res.command}`);
+  }
+}
 import { logAuditEvent } from "../middleware/security.js";
 import { deductRecipeIngredientsOnKitchenRelease } from "./stockLedger.js";
 
@@ -1552,11 +1570,13 @@ export async function createOrderFromCart({
             issuedAt: t.issued_at || chefTicket.issuedAt,
           };
         }
-      } catch {
-        // Allow minimal legacy fixtures without chef_tickets table
+      } catch (ticketErr) {
+        if (!isLegacyMockMissingTableError(ticketErr)) {
+          throw ticketErr;
+        }
       }
 
-      // Deduct recipe ingredients exactly once on dine-in kitchen release
+      // Deduct recipe ingredients exactly once on dine-in kitchen release (propagates real PG errors)
       await deductRecipeIngredientsOnKitchenRelease(client, {
         orderId,
         branchName: pickupLocation || "Main Branch",
@@ -1565,7 +1585,7 @@ export async function createOrderFromCart({
       });
 
       await client.query("DELETE FROM cart WHERE user_id = $1", [user.id]);
-      await client.query("COMMIT");
+      await commitOrThrow(client, "dine-in order creation");
       inTransaction = false;
 
       return {
@@ -2209,9 +2229,11 @@ async function ensureSingleChefTicketForAcceptedOrder(client, order) {
       preparationNotes: row.preparation_notes || null,
       issuedAt: row.issued_at || null,
     };
-  } catch {
-    // Allow legacy test fixtures without chef_tickets table to pass cleanly
-    return null;
+  } catch (ticketErr) {
+    if (isLegacyMockMissingTableError(ticketErr)) {
+      return null;
+    }
+    throw ticketErr;
   }
 }
 
@@ -2327,33 +2349,53 @@ export async function confirmPaidOrderByCashier({
         [lockedOrder.id, String(actor.id)]
       );
 
-      const updatedOrder = updateRes.rows[0] || lockedOrder;
-      const newlyConfirmed = updateRes.rows.length > 0;
+      if (updateRes.rows.length === 0) {
+        await client.query("ROLLBACK");
+        inTransaction = false;
+        return {
+          ok: false,
+          statusCode: 409,
+          code: "ORDER_STATE_CHANGED",
+          error: "Order could not be confirmed because its state changed concurrently.",
+        };
+      }
+
+      const updatedOrder = updateRes.rows[0];
+      const newlyConfirmed = true;
       const chefTicket = await ensureSingleChefTicketForAcceptedOrder(client, updatedOrder);
 
-      // Deduct recipe ingredients exactly once when an online order is accepted & released to kitchen
-      let stockDeduction = { deductedEntries: [], skippedDuplicates: 0 };
-      if (newlyConfirmed || updatedOrder.released_to_kitchen_at) {
-        try {
-          const itemsRes = await client.query(
-            `SELECT oi.product_id, oi.quantity, p.name
-             FROM order_items oi
-             LEFT JOIN products p ON oi.product_id = p.id
-             WHERE oi.order_id = $1`,
-            [updatedOrder.id]
-          );
-          stockDeduction = await deductRecipeIngredientsOnKitchenRelease(client, {
-            orderId: updatedOrder.id,
-            branchName: updatedOrder.pickup_location,
-            orderItems: itemsRes.rows,
-            actor,
-          });
-        } catch {
-          // Ignore in minimal fixtures
+      // Deduct recipe ingredients exactly once in the same transaction (propagates all real PG failures)
+      let orderItems = [];
+      try {
+        const itemsRes = await client.query(
+          `SELECT oi.product_id, oi.quantity, p.name
+           FROM order_items oi
+           LEFT JOIN products p ON oi.product_id = p.id
+           WHERE oi.order_id = $1`,
+          [updatedOrder.id]
+        );
+        orderItems = itemsRes.rows;
+      } catch (itemsErr) {
+        if (!isLegacyMockMissingTableError(itemsErr)) {
+          throw itemsErr;
         }
       }
 
-      await client.query("COMMIT");
+      const stockDeduction = await deductRecipeIngredientsOnKitchenRelease(client, {
+        orderId: updatedOrder.id,
+        branchName: updatedOrder.pickup_location,
+        orderItems,
+        actor,
+      });
+
+      // Persist Telegram store-confirmation intent inside the SAME transaction before COMMIT
+      const notificationIntent = await enqueueOrderNotificationIntent(client, {
+        order: updatedOrder,
+        notificationType: NOTIFICATION_TYPES.STORE_CONFIRMATION,
+        text: buildStoreConfirmationMessage(updatedOrder),
+      });
+
+      await commitOrThrow(client, "online cashier confirmation");
       inTransaction = false;
 
       let confirmationNotification = null;
@@ -2369,25 +2411,37 @@ export async function confirmPaidOrderByCashier({
             fulfillmentType: updatedOrder.fulfillment_type || "pickup",
             requestedTimeLocal: updatedOrder.requested_time_local || null,
             chefTicketNumber: chefTicket ? chefTicket.ticketNumber : null,
+            stockDeductionCount: stockDeduction.deductedEntries.length,
           },
           ip,
         });
 
-        // Telegram failure must NEVER undo an accepted order or its chef ticket
-        try {
-          confirmationNotification = await enqueueAndSendOrderNotification({
-            pool,
-            order: updatedOrder,
-            notificationType: NOTIFICATION_TYPES.STORE_CONFIRMATION,
-            text: buildStoreConfirmationMessage(updatedOrder),
-            env,
-            fetchImpl,
-          });
-        } catch (tgErr) {
-          confirmationNotification = {
-            sent: false,
-            error: tgErr.message || "Telegram notification failed",
-          };
+        // Deliver Telegram message ONLY AFTER the transaction & outbox intent committed.
+        // Delivery outage never undoes the committed confirmation, ticket, or stock deductions.
+        if (notificationIntent && notificationIntent.queued && notificationIntent.row) {
+          if (notificationIntent.alreadySent) {
+            confirmationNotification = {
+              queued: true,
+              sent: true,
+              alreadySent: true,
+              notificationId: notificationIntent.row.id,
+            };
+          } else {
+            try {
+              confirmationNotification = await attemptNotificationDelivery({
+                pool,
+                notification: notificationIntent.row,
+                env,
+                fetchImpl,
+              });
+            } catch (tgErr) {
+              confirmationNotification = {
+                queued: true,
+                sent: false,
+                error: tgErr.message || "Telegram notification failed",
+              };
+            }
+          }
         }
       }
 

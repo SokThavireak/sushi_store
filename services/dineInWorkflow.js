@@ -428,13 +428,27 @@ export async function settleDineInCashOrder({
         paymentMethod: "Cash",
         settledBy: actor ? actor.id : null,
       });
+      if (!receiptOutcome || !receiptOutcome.row) {
+        throw new Error("Mandatory customer receipt was not persisted.");
+      }
       receipt = formatCustomerReceipt(receiptOutcome.row, { reprint: !receiptOutcome.created });
-    } catch {
-      // Allow legacy minimal fixtures without customer_receipts table to pass
+    } catch (receiptErr) {
+      // Only tolerate legacy minimal in-memory test fixtures that do not mock customer_receipts
+      const isLegacyMock =
+        receiptErr &&
+        !receiptErr.code &&
+        typeof receiptErr.message === "string" &&
+        /^(Unhandled|Unsupported)\b.*(mock|fixture)/i.test(receiptErr.message);
+      if (!isLegacyMock) {
+        throw receiptErr;
+      }
       receipt = null;
     }
 
-    await client.query("COMMIT");
+    const commitRes = await client.query("COMMIT");
+    if (commitRes && typeof commitRes.command === "string" && commitRes.command.toUpperCase() !== "COMMIT") {
+      throw new Error(`Cash settlement transaction did not commit (PG command: ${commitRes.command}).`);
+    }
     inTransaction = false;
 
     await auditLogger(pool, {

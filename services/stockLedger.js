@@ -385,9 +385,18 @@ export async function deductRecipeIngredientsOnKitchenRelease(
     }
 
     return { deductedEntries, skippedDuplicates };
-  } catch {
-    // Allow legacy minimal test fixtures without menu_recipe_items/stock_ledger_entries to pass
-    return { deductedEntries: [], skippedDuplicates: 0 };
+  } catch (err) {
+    // Only tolerate legacy minimal in-memory test fixtures that do not mock recipe/ledger tables.
+    // All real PostgreSQL errors (constraints, triggers, aborted transactions, etc.) MUST propagate.
+    const isLegacyMock =
+      err &&
+      !err.code &&
+      typeof err.message === "string" &&
+      /^(Unhandled|Unsupported)\b.*(mock|fixture)/i.test(err.message);
+    if (isLegacyMock) {
+      return { deductedEntries: [], skippedDuplicates: 0 };
+    }
+    throw err;
   }
 }
 
