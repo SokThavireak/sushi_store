@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import bcrypt from "bcrypt";
-import { getAbaConfig } from "../services/abaPayment.js";
+import { closeAbaTransaction, getAbaConfig } from "../services/abaPayment.js";
 import {
   ONLINE_PAYMENT_METHOD,
   createOrderFromCart,
@@ -679,6 +679,72 @@ export const createTelegramOrder = async (req, res) => {
     return res.status(500).json({ error: "Unable to create Telegram order." });
   }
 };
+
+export async function cancelTelegramOrder(req, res) {
+  const env = req.env || process.env;
+  const config = getAbaConfig(env);
+  const userId = req.tgUser.id;
+  const id = req.params.id;
+  if (!/^[1-9]\d{0,9}$/.test(id) || Number(id) > 2147483647) {
+    return res.status(400).json({ error: "Invalid order number." });
+  }
+  let client;
+  try {
+    client = await req.pool.connect();
+    await client.query("BEGIN");
+    const { rows: [order] } = await client.query(
+      "SELECT * FROM orders WHERE id = $1 AND user_id = $2 AND order_channel = 'online' FOR UPDATE",
+      [id, userId]
+    );
+    const reject = async (code, error) => {
+      await client.query("ROLLBACK");
+      return res.status(code).json({ error });
+    };
+    if (!order) return await reject(404, "Order not found.");
+    const cancelled = { orderId: order.id, orderStatus: "Cancelled", paymentStatus: "CANCELLED", paid: false, payment: null };
+    if (order.status === "Cancelled" && order.payment_status === "CANCELLED") {
+      await client.query("COMMIT");
+      return res.json(cancelled);
+    }
+    const unpaid = ["PENDING", "DECLINED", "EXPIRED"];
+    if (order.status !== "Awaiting Payment" || !unpaid.includes(order.payment_status) ||
+        order.payment_method !== ONLINE_PAYMENT_METHOD || order.paid_at || order.released_to_kitchen_at) {
+      return await reject(409, "Only unpaid pickup orders can be cancelled here. Contact the branch for help.");
+    }
+    const { rows: [tx] } = await client.query(
+      "SELECT * FROM payment_transactions WHERE order_id = $1 ORDER BY id DESC LIMIT 1 FOR UPDATE", [order.id]
+    );
+    if (!tx || tx.provider !== "ABA_PAYWAY" || !unpaid.includes(tx.status) ||
+        !config.isConfigured || tx.merchant_id !== config.merchantId) {
+      return await reject(409, "Unable to confirm payment status. Check your order before trying again.");
+    }
+    // Lock in the same order as verification. Never close an already settled payment.
+    if (tx.status === "PENDING") {
+      const close = req.abaClient?.closeAbaTransaction || closeAbaTransaction;
+      if (!await close({ tranId: tx.tran_id }, { env })) {
+        return await reject(409, "ABA did not confirm cancellation. Check payment status before trying again.");
+      }
+      await client.query(
+        `UPDATE payment_transactions SET status = 'CANCELLED', provider_payment_status = 'CANCELLED',
+         updated_at = NOW() WHERE id = $1`, [tx.id]
+      );
+    }
+    await client.query(
+      `UPDATE orders SET status = 'Cancelled', payment_status = 'CANCELLED',
+       cancelled_at = NOW(), cancelled_by = $2, cancelled_by_role = 'user',
+       cancellation_reason = 'Customer cancelled unpaid order in Telegram' WHERE id = $1`,
+      [order.id, String(userId)]
+    );
+    await client.query("COMMIT");
+    return res.json(cancelled);
+  } catch (err) {
+    if (client) await client.query("ROLLBACK").catch(() => {});
+    console.error("[TELEGRAM_CANCEL_ERROR]", err.code || err.name);
+    return res.status(503).json({ error: "Cancellation could not be confirmed. Check your order before paying." });
+  } finally {
+    client?.release();
+  }
+}
 
 /**
  * GET /api/tg/orders

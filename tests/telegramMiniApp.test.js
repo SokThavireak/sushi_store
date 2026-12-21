@@ -15,6 +15,7 @@ import {
   configureTelegramBotMenuButton,
 } from "../services/telegramService.js";
 import { updateStaffOrderStatusAtomically } from "../services/paymentWorkflow.js";
+import { closeAbaTransaction } from "../services/abaPayment.js";
 import {
   handleTelegramWebhook,
   renderTelegramMiniApp,
@@ -26,6 +27,7 @@ import {
   addTelegramCartItem,
   updateTelegramCartItem,
   createTelegramOrder,
+  cancelTelegramOrder,
   listTelegramOrders,
   getTelegramOrderStatus,
   verifyTelegramOrderPayment,
@@ -137,6 +139,58 @@ function createMockRes() {
     },
   };
 }
+
+test("PayWay closure requires a successful response for the requested transaction", async () => {
+  const env = { PAYWAY_MERCHANT_ID: "test", PAYWAY_API_KEY: "key" };
+  for (const [code, tran_id, ok, expected] of [["00","T1",true,true],["00","T2",true,false],["1","T1",true,false],["00","T1",false,false]]) {
+    const fetchImpl = async (url, options) => {
+      assert.equal(url, "https://checkout-sandbox.payway.com.kh/api/payment-gateway/v1/payments/close-transaction");
+      assert.equal(JSON.parse(options.body).tran_id, "T1");
+      return { ok, json: async () => ({ status: { code, tran_id } }) };
+    };
+    assert.equal(await closeAbaTransaction({ tranId: "T1" }, { env, fetchImpl }), expected);
+  }
+});
+
+test("Telegram cancellation is owner-only, blocks paid orders and commits only after ABA confirms", async () => {
+  const order = { id: 7, status: "Awaiting Payment", payment_method: "ABA_KHQR", payment_status: "PENDING" };
+  const tx = { id: 8, tran_id: "T1", merchant_id: "test", status: "PENDING", provider: "ABA_PAYWAY" };
+  const writes = [];
+  let calls = 0;
+  let confirmed = false;
+  const query = async (sql, params) => {
+    if (sql.startsWith("SELECT * FROM orders")) {
+      assert.match(sql, /user_id = \$2.*FOR UPDATE/);
+      return { rows: params[1] === 10 ? [order] : [] };
+    }
+    if (sql.startsWith("SELECT * FROM payment_transactions")) return { rows: [tx] };
+    if (sql.startsWith("UPDATE")) writes.push(sql);
+  };
+  async function cancel(id) {
+    const res = createMockRes();
+    await cancelTelegramOrder({
+      tgUser: { id }, params: { id: "7" },
+      env: { PAYWAY_MERCHANT_ID: "test", PAYWAY_API_KEY: "key" },
+      pool: { connect: async () => ({ query, release() {} }) },
+      abaClient: { closeAbaTransaction: async () => { calls++; return confirmed; } },
+    }, res);
+    return res.statusCode;
+  }
+  assert.equal(await cancel(11), 404);
+  order.payment_status = "PAID";
+  assert.equal(await cancel(10), 409);
+  order.payment_status = "PENDING";
+  tx.status = "APPROVED";
+  assert.equal(await cancel(10), 409);
+  assert.equal(calls, 0);
+  tx.status = "PENDING";
+  assert.equal(await cancel(10), 409);
+  assert.equal(writes.length, 0);
+  confirmed = true;
+  assert.equal(await cancel(10), 200);
+  assert.equal(writes.length, 2);
+  assert.equal(calls, 2);
+});
 
 test("Demo Telegram login keeps username separate from role and restores the correct customer", async () => {
   const pool = createMockPool();

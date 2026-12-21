@@ -1748,6 +1748,17 @@ export async function verifyOnlineOrderPayment({
       const lockedOrder = lockedOrderRes.rows[0];
       const lockedTx = lockedTxRes.rows[0];
 
+      // A status check may have started before the customer closed the QR.
+      // Preserve cancellation unless ABA reports a verified late payment.
+      if (lockedOrder.status === "Cancelled" && lockedOrder.payment_status === "CANCELLED" &&
+          !(evaluation.verified && evaluation.outcome === "APPROVED")) {
+        await client.query("COMMIT");
+        return { statusCode: 200, payload: {
+          orderId: lockedOrder.id, paid: false, orderStatus: "Cancelled",
+          paymentStatus: "CANCELLED", payment: null,
+        } };
+      }
+
       // Concurrent check may have already settled this order
       if (isOrderPaymentSettled(lockedOrder) && lockedTx.status === "APPROVED") {
         await client.query("COMMIT");

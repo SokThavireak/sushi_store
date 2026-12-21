@@ -47,6 +47,7 @@ import {
   updateTelegramCartItem,
   removeTelegramCartItem,
   createTelegramOrder,
+  cancelTelegramOrder,
   listTelegramOrders,
   getTelegramOrderStatus,
   verifyTelegramOrderPayment,
@@ -184,6 +185,7 @@ app.post("/api/tg/cart/items", authenticateTelegramCustomer, addTelegramCartItem
 app.patch("/api/tg/cart/items/:productId", authenticateTelegramCustomer, updateTelegramCartItem);
 app.delete("/api/tg/cart/items/:productId", authenticateTelegramCustomer, removeTelegramCartItem);
 app.post("/api/tg/orders", authenticateTelegramCustomer, paymentRateLimiter, createTelegramOrder);
+app.post("/api/tg/orders/:id/cancel", authenticateTelegramCustomer, paymentRateLimiter, cancelTelegramOrder);
 app.get("/api/tg/orders", authenticateTelegramCustomer, listTelegramOrders);
 app.get("/api/tg/orders/:id/status", authenticateTelegramCustomer, getTelegramOrderStatus);
 app.post("/api/tg/orders/:id/verify", authenticateTelegramCustomer, paymentRateLimiter, verifyTelegramOrderPayment);

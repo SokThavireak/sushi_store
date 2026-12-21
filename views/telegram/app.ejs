@@ -322,11 +322,19 @@
           >
             <i class="fa-solid fa-rotate mr-1.5"></i> Check Payment Status
           </button>
+          <button id="cancel-payment" type="button" class="w-full py-3 text-sm text-red-300">Cancel unpaid order</button>
         </div>
       </div>
     </section>
 
     <!-- TAB 4: MY ORDERS -->
+    <dialog id="cancel-dialog" aria-labelledby="cancel-title" class="m-auto w-[92%] max-w-md border border-gold/40 bg-[#12141A] p-5 text-sand backdrop:bg-black/75">
+      <h2 id="cancel-title" class="font-serif text-2xl">Cancel order?</h2>
+      <p class="mt-3 text-sm text-sand-muted">This closes the ABA payment request. If you already paid, check payment status instead.</p>
+      <p id="cancel-error" role="alert" class="mt-2 text-xs text-red-300"></p>
+      <button type="button" id="cancel-confirm" class="mt-4 w-full py-3 border border-red-300 text-red-300 disabled:opacity-50">Cancel order</button>
+      <button type="button" id="cancel-back" class="mt-2 w-full py-3 text-sm text-sand">Keep order</button>
+    </dialog>
     <section id="view-orders" class="hidden max-w-md mx-auto space-y-4" aria-label="My Orders">
       <div class="flex items-baseline justify-between border-b border-white/10 pb-3">
         <div>
@@ -679,6 +687,7 @@
 
         const isPaid = Boolean(order.paid) || String(order.paymentStatus || '').toUpperCase() === 'PAID';
         const isClosed = order.orderStatus === 'Cancelled' || order.orderStatus === 'Refunded';
+        document.getElementById('cancel-payment').classList.toggle('hidden', !canCancel(order));
         const needsReconciliation = Boolean(order.needsReconciliation) || (isPaid && !order.releasedToKitchenAt);
 
         const headingEl = document.getElementById('tg-payment-heading');
@@ -773,7 +782,7 @@
 
         list.innerHTML = state.orders
           .map((o) => {
-            const canResume = !o.paid && o.orderStatus !== 'Cancelled' && o.orderStatus !== 'Refunded';
+            const canResume = canCancel(o) && o.paymentStatus === 'PENDING';
             const reconBadge = o.needsReconciliation
               ? '<span class="inline-block mt-2 px-2 py-0.5 text-[10px] uppercase tracking-[0.14em] border border-amber-400/50 text-amber-300">Payment Received · Contact Staff for Reconciliation</span>'
               : '';
@@ -788,11 +797,15 @@
                 <span class="px-2 py-0.5 border border-white/15 text-sand">Preparation: ${escapeHtml(o.orderStatus)}</span>
               </div>
               ${reconBadge}
+              ${canCancel(o) ? `<button type="button" data-cancel-order="${o.orderId}" class="w-full py-2 text-sm text-red-300">Cancel unpaid order</button>` : ''}
               ${canResume ? `<button type="button" data-resume-order="${o.orderId}" class="mt-2 w-full py-2 border border-gold/60 text-gold text-[10px] uppercase tracking-[0.2em]">Resume KHQR Payment</button>` : ''}
             </article>`;
           })
           .join('');
 
+        list.querySelectorAll('[data-cancel-order]').forEach(btn => {
+          btn.addEventListener('click', () => askCancel(state.orders.find(o => String(o.orderId) === btn.dataset.cancelOrder)));
+        });
         list.querySelectorAll('[data-resume-order]').forEach((btn) => {
           btn.addEventListener('click', () => {
             const id = Number(btn.getAttribute('data-resume-order'));
@@ -805,6 +818,52 @@
           });
         });
       }
+
+      function canCancel(order) {
+        return order && !order.paid && !order.releasedToKitchenAt &&
+          order.orderStatus === 'Awaiting Payment' &&
+          ['PENDING', 'EXPIRED', 'DECLINED'].includes(order.paymentStatus);
+      }
+
+      const cancelDialog = document.getElementById('cancel-dialog');
+      const cancelConfirm = document.getElementById('cancel-confirm');
+      const cancelBack = document.getElementById('cancel-back');
+      const cancelError = document.getElementById('cancel-error');
+      function askCancel(order) {
+        if (!canCancel(order)) return;
+        cancelDialog.dataset.orderId = String(order.orderId);
+        document.getElementById('cancel-title').textContent = 'Cancel order #' + order.orderId + '?';
+        cancelError.textContent = '';
+        cancelDialog.showModal();
+      }
+      document.getElementById('cancel-payment').addEventListener('click', () => askCancel(state.activeOrder));
+      cancelBack.addEventListener('click', () => cancelDialog.close());
+      cancelDialog.addEventListener('cancel', e => { if (cancelConfirm.disabled) e.preventDefault(); });
+      cancelConfirm.addEventListener('click', async () => {
+        const id = cancelDialog.dataset.orderId;
+        cancelConfirm.disabled = cancelBack.disabled = true;
+        cancelConfirm.textContent = 'Cancelling…';
+        try {
+          const res = await apiFetch('/api/tg/orders/' + encodeURIComponent(id) + '/cancel', { method: 'POST' });
+          if (!res.ok) {
+            cancelError.textContent = res.data.error || 'Check your order status and try again.';
+            return;
+          }
+          if (String(state.activeOrder?.orderId) === id) {
+            state.activeOrder = { ...state.activeOrder, ...res.data };
+            renderPaymentView();
+          }
+          state.orders = state.orders.map(o => String(o.orderId) === id ? { ...o, ...res.data } : o);
+          renderOrders();
+          cancelDialog.close();
+          showToast('Order #' + id + ' cancelled.');
+        } catch {
+          cancelError.textContent = 'Unable to confirm cancellation. Check your order status.';
+        } finally {
+          cancelConfirm.disabled = cancelBack.disabled = false;
+          cancelConfirm.textContent = 'Cancel order';
+        }
+      });
 
       async function addToCart(productId) {
         const res = await apiFetch('/api/tg/cart/items', {
@@ -949,6 +1008,7 @@
           const res = await apiFetch(`/api/tg/orders/${encodeURIComponent(order.orderId)}/verify`, {
             method: 'POST',
           });
+          if (state.activeOrder !== order) return;
           if (res.ok) {
             state.activeOrder = {
               ...order,

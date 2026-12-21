@@ -238,6 +238,21 @@ export function buildCheckTransactionPayload({
   };
 }
 
+// Close uses the same signed fields as check-transaction-2. A timeout or an
+// ambiguous reply must never be treated as confirmation of cancellation.
+export async function closeAbaTransaction({ tranId }, { env = process.env, fetchImpl = fetch } = {}) {
+  const config = getAbaConfig(env);
+  const response = await fetchImpl(config.baseUrl + "/api/payment-gateway/v1/payments/close-transaction", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify(buildCheckTransactionPayload({ tranId, config })),
+    signal: AbortSignal.timeout(8000),
+    redirect: "error",
+  });
+  const { status } = await response.json();
+  return response.ok && ["00", "0"].includes(String(status?.code)) && status?.tran_id === tranId;
+}
+
 /**
  * Call ABA PayWay generate-qr endpoint.
  */
