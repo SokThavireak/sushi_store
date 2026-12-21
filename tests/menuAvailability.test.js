@@ -351,6 +351,7 @@ test("SUSHI-OPS-003: Mark salmon rolls sold out at Branch A, independent at Bran
   );
 
   const blockedOnline = await createOrderFromCart({
+    now: new Date("2026-12-18T08:00:00Z"),
     pool,
     user: customer,
     body: {
@@ -397,6 +398,7 @@ test("SUSHI-OPS-003: Mark salmon rolls sold out at Branch A, independent at Bran
   assert.equal(branchSwitchCheck.ok, true);
 
   const riversideCheckout = await createOrderFromCart({
+    now: new Date("2026-12-18T08:00:00Z"),
     pool,
     user: customer,
     body: {
@@ -447,6 +449,7 @@ test("SUSHI-OPS-003: Pending KHQR paid after item becomes sold out records payme
   // Customer issues KHQR while Spicy Salmon Crunch Roll is available at Murakami Central
   pool.state.cart.push({ user_id: 10, product_id: 5, quantity: 2 });
   const created = await createOrderFromCart({
+    now: new Date("2026-12-18T08:00:00Z"),
     pool,
     user: customer,
     body: {

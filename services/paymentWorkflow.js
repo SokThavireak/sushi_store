@@ -896,6 +896,7 @@ export function serializePaymentForClient(tx) {
 export async function createOrderFromCart({
   pool,
   user,
+  telegramPickupTime,
   body = {},
   ip = "unknown",
   env = process.env,
@@ -1068,14 +1069,17 @@ export async function createOrderFromCart({
             }
           }
 
+        }
+
+        if (isWebsiteOrderingFlow || telegramPickupTime !== undefined) {
           const branchRes = await client.query(
-            "SELECT id, name, address, status, hours_mon_fri, hours_sat_sun FROM locations WHERE name = $1 LIMIT 1",
+            "SELECT id, name, address, status, hours_mon_fri, hours_sat_sun FROM locations WHERE name = $1 LIMIT 1 FOR SHARE",
             [pickupLocation]
           );
           const branch = branchRes.rows[0] || null;
           const scheduleCheck = validateRequestedTimeForBranch({
             location: branch,
-            requestedTime: body.requested_time,
+            requestedTime: telegramPickupTime ?? body.requested_time,
             now,
             timeZone: env.STORE_TIMEZONE || DEFAULT_STORE_TIMEZONE,
           });
@@ -1219,11 +1223,12 @@ export async function createOrderFromCart({
           : await client.query(
               `INSERT INTO orders (
                  user_id, total_price, payment_method, pickup_location, status, table_number,
-                 order_channel, payment_status, currency, released_to_kitchen_at, checkout_fingerprint
+                 order_channel, payment_status, currency, released_to_kitchen_at, checkout_fingerprint,
+                 requested_time, requested_time_local
                )
-               VALUES ($1, $2, $3, $4, 'Awaiting Payment', NULL, 'online', 'PENDING', 'USD', NULL, $5)
+               VALUES ($1, $2, $3, $4, 'Awaiting Payment', NULL, 'online', 'PENDING', 'USD', NULL, $5, $6, $7)
                RETURNING id, total_price, status, payment_status, order_channel, currency`,
-              [user.id, normalizedTotal.numeric, ONLINE_PAYMENT_METHOD, pickupLocation, fingerprint]
+              [user.id, normalizedTotal.numeric, ONLINE_PAYMENT_METHOD, pickupLocation, fingerprint, requestedTimeIso, requestedTimeLocal]
             );
 
         if (isWebsiteOrderingFlow && customerPhone) {

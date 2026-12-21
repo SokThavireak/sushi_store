@@ -216,7 +216,7 @@ function createTelegramFixtureDb() {
       { id: 2, name: "Tuna Maki", category: "Rolls", price: 8.5, image_url: "/img/tuna.jpg", is_best_seller: false },
     ],
     locations: [
-      { id: 1, name: "Murakami Central", address: "123 Sakura Blvd", status: "Open" },
+      { id: 1, name: "Murakami Central", address: "123 Sakura Blvd", status: "Open", hours_mon_fri: "10:00 - 22:00", hours_sat_sun: "10:00 - 22:00" },
       { id: 2, name: "Closed Branch", address: "99 Closed Rd", status: "Closed" },
     ],
     cart: [],
@@ -323,11 +323,12 @@ function createTelegramFixtureDb() {
       if (upper.startsWith("SELECT ID, NAME FROM CATEGORIES")) {
         return { rows: [...working.categories], rowCount: working.categories.length };
       }
-      if (upper.startsWith("SELECT ID, NAME, ADDRESS, STATUS FROM LOCATIONS WHERE STATUS = 'OPEN'")) {
+      if (upper.startsWith("SELECT ID, NAME, STATUS, HOURS_MON_FRI, HOURS_SAT_SUN FROM LOCATIONS WHERE STATUS = 'OPEN'")) {
         const rows = working.locations.filter((l) => l.status === "Open");
         return { rows, rowCount: rows.length };
       }
-      if (upper.startsWith("SELECT ID, NAME, STATUS FROM LOCATIONS WHERE NAME = $1 AND STATUS = 'OPEN'")) {
+      if (upper.startsWith("SELECT ID, NAME, ADDRESS, STATUS, HOURS_MON_FRI, HOURS_SAT_SUN FROM LOCATIONS WHERE NAME = $1") ||
+          upper.startsWith("SELECT ID, NAME, STATUS FROM LOCATIONS WHERE NAME = $1 AND STATUS = 'OPEN'")) {
         const rows = working.locations.filter((l) => l.name === params[0] && l.status === "Open");
         return { rows, rowCount: rows.length };
       }
@@ -916,6 +917,13 @@ test("SUSHI-TG-001: Reuses ABA KHQR workflow for same-phone deep link + KHQR ima
 
   // Checkout tap 1
   const idemKey = `tg-${customerA.id}-Murakami Central-1x2`;
+  for (const [time, code] of [["", "MISSING_REQUESTED_TIME"], ["2099-01-01T22:00", "OUTSIDE_BRANCH_HOURS"], ["2001-01-01T12:00", "REQUESTED_TIME_IN_PAST"]]) {
+    const rejected = createMockRes();
+    await createTelegramOrder({ tgUser: customerA, pool: db, env: TEST_ENV, abaClient,
+      body: { pickup_location: "Murakami Central", requested_time: time } }, rejected);
+    assert.equal(rejected.statusCode, 400);
+    assert.equal(rejected.body.code, code);
+  }
   const checkout1 = createMockRes();
   await createTelegramOrder(
     {
@@ -924,7 +932,7 @@ test("SUSHI-TG-001: Reuses ABA KHQR workflow for same-phone deep link + KHQR ima
       env: TEST_ENV,
       ip: "127.0.0.1",
       abaClient,
-      body: { pickup_location: "Murakami Central", idempotency_key: idemKey },
+      body: { pickup_location: "Murakami Central", requested_time: "2099-01-01T12:00", idempotency_key: idemKey },
     },
     checkout1
   );
@@ -943,7 +951,7 @@ test("SUSHI-TG-001: Reuses ABA KHQR workflow for same-phone deep link + KHQR ima
       env: TEST_ENV,
       ip: "127.0.0.1",
       abaClient,
-      body: { pickup_location: "Murakami Central", idempotency_key: idemKey },
+      body: { pickup_location: "Murakami Central", requested_time: "2099-01-01T12:00", idempotency_key: idemKey },
     },
     checkout2
   );
@@ -1012,7 +1020,7 @@ test("SUSHI-TG-001: Reuses ABA KHQR workflow for same-phone deep link + KHQR ima
 
   const order2Res = createMockRes();
   await createTelegramOrder(
-    { tgUser: customerA, pool: db, env: TEST_ENV, ip: "127.0.0.1", abaClient: lateAba, body: { pickup_location: "Murakami Central" } },
+    { tgUser: customerA, pool: db, env: TEST_ENV, ip: "127.0.0.1", abaClient: lateAba, body: { pickup_location: "Murakami Central", requested_time: "2099-01-01T13:00" } },
     order2Res
   );
   const order2Id = order2Res.body.orderId;

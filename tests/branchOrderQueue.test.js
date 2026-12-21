@@ -505,6 +505,7 @@ test("SUSHI-OPS-001: Paid online pickup -> Awaiting confirmation -> cashier acce
   pool.state.cart.push({ user_id: 10, product_id: 3, quantity: 2 });
 
   const created = await createOrderFromCart({
+    now: new Date("2026-12-18T08:00:00Z"),
     pool,
     user: { id: 10, role: "user", email: "guest@example.com" },
     body: {
@@ -669,6 +670,7 @@ test("SUSHI-OPS-001: Unpaid dine-in table creates chef ticket immediately, stays
   // Telegram outage during online cashier acceptance must NOT undo accepted order or chef ticket
   pool.state.cart.push({ user_id: 10, product_id: 1, quantity: 2 });
   const onlineOrder = await createOrderFromCart({
+    now: new Date("2026-12-18T08:00:00Z"),
     pool,
     user: { id: 10, role: "user", email: "guest@example.com" },
     body: {

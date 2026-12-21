@@ -19,6 +19,7 @@ import {
   verifyTelegramSessionToken,
 } from "../services/telegramService.js";
 import { getBranchAvailabilityMap } from "../services/menuAvailability.js";
+import { DEFAULT_STORE_TIMEZONE, getLocalDateParts } from "../services/branchSchedule.js";
 
 const MAX_ITEM_QUANTITY = 99;
 
@@ -413,7 +414,7 @@ export const getTelegramBootstrap = async (req, res) => {
                          to_jsonb(products)->>'description' AS description
                   FROM products ORDER BY id ASC`),
       pool.query("SELECT id, name FROM categories ORDER BY id ASC"),
-      pool.query("SELECT id, name, address, status FROM locations WHERE status = 'Open' ORDER BY id ASC"),
+      pool.query("SELECT id, name, status, hours_mon_fri, hours_sat_sun FROM locations WHERE status = 'Open' ORDER BY id ASC"),
       loadCustomerCart(pool, req.tgUser.id),
       loadActiveOnlineOrder(pool, req.tgUser.id),
     ]);
@@ -446,6 +447,8 @@ export const getTelegramBootstrap = async (req, res) => {
         };
       }),
       locations: locationsRes.rows,
+      storeTimezone: env.STORE_TIMEZONE || DEFAULT_STORE_TIMEZONE,
+      storeTime: getLocalDateParts(new Date(), env.STORE_TIMEZONE || DEFAULT_STORE_TIMEZONE).localIso,
       cart,
       activeOrder,
       ...availability,
@@ -616,6 +619,7 @@ export const createTelegramOrder = async (req, res) => {
     const result = await createOrderFromCart({
       pool,
       user: req.tgUser,
+      telegramPickupTime: String(req.body?.requested_time || "").trim(),
       body: {
         pickup_location: locRes.rows[0].name,
         payment_method: ONLINE_PAYMENT_METHOD,
@@ -663,6 +667,7 @@ export const listTelegramOrders = async (req, res) => {
       orders.push({
         orderId: order.id,
         pickupLocation: order.pickup_location,
+        requestedTimeLocal: order.requested_time_local,
         amount: Number(order.total_price).toFixed(2),
         currency: order.currency || "USD",
         paymentMethod: order.payment_method,

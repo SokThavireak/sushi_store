@@ -215,15 +215,27 @@
       <div id="cart-items-list" class="space-y-2.5"></div>
 
       <div id="cart-checkout-panel" class="hidden bg-[#12141A] border border-white/10 p-4 space-y-4">
-        <div>
+        <dialog id="pickup-dialog" aria-labelledby="pickup-title" class="m-auto w-[92%] max-w-md border border-gold/40 bg-[#12141A] p-5 text-sand backdrop:bg-black/75">
+          <form id="pickup-form" class="space-y-4">
+          <h2 id="pickup-title" class="font-serif text-2xl">Choose your pickup</h2>
+          <div>
           <label for="pickup-location-select" class="block text-[10px] uppercase tracking-[0.22em] text-gold mb-2">
-            Pickup Location
+            Branch
           </label>
           <select
-            id="pickup-location-select"
+            id="pickup-location-select" required
             class="w-full bg-[#181A22] border border-white/15 px-3.5 py-3 text-xs text-sand focus:outline-none focus:border-gold"
           ></select>
-        </div>
+          <p id="pickup-hours" class="mt-2 text-xs text-sand-muted"></p>
+          </div>
+          <label class="block text-xs text-gold">Pickup date and time <span id="pickup-zone"></span>
+            <input type="datetime-local" required id="pickup-time" style="color-scheme:dark" class="mt-2 block w-full min-w-0 bg-[#181A22] border border-white/15 p-3 text-sm text-sand">
+          </label>
+          <p id="pickup-error" role="alert" class="text-xs text-red-300"></p>
+          <button id="pickup-confirm" type="submit" class="w-full py-3 bg-gold text-[#0B0C10] text-sm font-semibold disabled:opacity-50">Generate ABA QR</button>
+          <button id="pickup-back" type="button" class="w-full text-xs text-sand-muted py-2">Back to cart</button>
+          </form>
+        </dialog>
 
         <div class="flex items-center justify-between border-t border-white/10 pt-3">
           <span class="text-[11px] uppercase tracking-[0.2em] text-sand-muted">Server Total (USD)</span>
@@ -238,7 +250,7 @@
           Pay with ABA KHQR
         </button>
         <p class="text-[11px] text-sand-muted text-center">
-          Verified ABA PayWay KHQR only · Kitchen releases automatically upon confirmation.
+          Choose a pickup branch and time before generating your QR code.
         </p>
       </div>
     </section>
@@ -620,7 +632,7 @@
         panel.classList.remove('hidden');
         if (subtotalEl) subtotalEl.textContent = `$${state.cart.subtotal}`;
         if (checkoutBtn) {
-          checkoutBtn.disabled = !state.paymentAvailable || state.checkoutInFlight || state.locations.length === 0;
+          checkoutBtn.disabled = !state.paymentAvailable || state.checkoutInFlight;
           checkoutBtn.textContent = state.checkoutInFlight
             ? 'GENERATING KHQR…'
             : state.paymentAvailable
@@ -636,13 +648,9 @@
           select.innerHTML = '<option value="">No open pickup locations available</option>';
           return;
         }
-        const prev = select.value;
-        select.innerHTML = state.locations
-          .map((loc) => `<option value="${escapeHtml(loc.name)}">${escapeHtml(loc.name)}${loc.address ? ` — ${escapeHtml(loc.address)}` : ''}</option>`)
+        select.innerHTML = '<option value="">Select a branch</option>' + state.locations
+          .map((loc) => `<option value="${escapeHtml(loc.name)}">${escapeHtml(loc.name)}</option>`)
           .join('');
-        if (prev && state.locations.some((l) => l.name === prev)) {
-          select.value = prev;
-        }
       }
 
       function stopPolling() {
@@ -772,7 +780,7 @@
                 <span class="font-mono text-xs text-sand">#${o.orderId}</span>
                 <span class="font-serif text-lg text-gold">$${escapeHtml(o.amount)}</span>
               </div>
-              <p class="text-[11px] text-sand-muted">Pickup: ${escapeHtml(o.pickupLocation || 'Atelier')}</p>
+              <p class="text-[11px] text-sand-muted">Pickup: ${escapeHtml(o.pickupLocation || 'Atelier')} ${escapeHtml((o.requestedTimeLocal || '').replace('T', ' '))}</p>
               <div class="flex flex-wrap gap-2 text-[10px] uppercase tracking-[0.14em]">
                 <span class="px-2 py-0.5 border border-gold/40 text-gold">Payment: ${escapeHtml(o.paymentStatus)}</span>
                 <span class="px-2 py-0.5 border border-white/15 text-sand">Preparation: ${escapeHtml(o.orderStatus)}</span>
@@ -824,7 +832,48 @@
         renderCart();
       }
 
-      async function handleCheckout() {
+      const pickupDialog = document.getElementById('pickup-dialog');
+      const pickupTime = document.getElementById('pickup-time');
+      const branchSelect = document.getElementById('pickup-location-select');
+      const pickupError = document.getElementById('pickup-error');
+      const confirmPickup = document.getElementById('pickup-confirm');
+      function updateBranchHours() {
+        const branch = state.locations.find(l => l.name === branchSelect.value);
+        document.getElementById('pickup-hours').textContent = branch
+          ? `Mon–Fri ${branch.hours_mon_fri || 'Closed'} · Sat–Sun ${branch.hours_sat_sun || 'Closed'}` : '';
+        pickupError.textContent = '';
+      }
+      branchSelect.addEventListener('change', updateBranchHours);
+      document.getElementById('pickup-back').addEventListener('click', () => pickupDialog.close());
+      pickupDialog.addEventListener('cancel', e => { if (state.checkoutInFlight) e.preventDefault(); });
+
+      async function openPickup() {
+        if (state.checkoutInFlight || !state.paymentAvailable) return;
+        pickupDialog.showModal();
+        confirmPickup.disabled = true;
+        branchSelect.disabled = pickupTime.disabled = true;
+        pickupError.textContent = 'Checking branches…';
+        try {
+          const res = await apiFetch('/api/tg/bootstrap');
+          if (!res.ok) throw new Error();
+          state.locations = res.data.locations || [];
+          renderLocations();
+          updateBranchHours();
+          pickupTime.value = '';
+          pickupTime.min = res.data.storeTime;
+          document.getElementById('pickup-zone').textContent = '(' + res.data.storeTimezone + ')';
+          if (!state.locations.length) {
+            pickupError.textContent = 'No branches are accepting pickup orders. Please try again later.';
+            return;
+          }
+          branchSelect.disabled = pickupTime.disabled = confirmPickup.disabled = false;
+        } catch {
+          pickupError.textContent = 'Unable to load branches. Go back and try again.';
+        }
+      }
+
+      async function handleCheckout(event) {
+        event.preventDefault();
         if (state.checkoutInFlight || !state.paymentAvailable) return;
         const select = document.getElementById('pickup-location-select');
         const pickupLocation = select ? select.value : '';
@@ -837,17 +886,22 @@
         renderCart();
 
         try {
-          const idempotencyKey = computeCartIdempotencyKey(pickupLocation);
+          confirmPickup.disabled = document.getElementById('pickup-back').disabled = true;
+          pickupTime.disabled = branchSelect.disabled = true;
+          pickupError.textContent = '';
+          confirmPickup.textContent = 'Generating QR…';
+          const idempotencyKey = computeCartIdempotencyKey(pickupLocation + '-' + pickupTime.value);
           const res = await apiFetch('/api/tg/orders', {
             method: 'POST',
             body: JSON.stringify({
               pickup_location: pickupLocation,
+              requested_time: pickupTime.value,
               idempotency_key: idempotencyKey,
             }),
           });
 
           if (!res.ok) {
-            showToast(res.data.error || 'Unable to start ABA KHQR payment.');
+            pickupError.textContent = res.data.error || 'Unable to start ABA KHQR payment.';
             return;
           }
 
@@ -864,12 +918,18 @@
             payment: res.data.payment || null,
           };
 
+          pickupDialog.close();
+          switchTab('payment');
           const cartRes = await apiFetch('/api/tg/cart');
           if (cartRes.ok) state.cart = cartRes.data;
           renderMenu();
           renderCart();
-          switchTab('payment');
+        } catch {
+          pickupError.textContent = 'Check your connection and retry with the same pickup time.';
         } finally {
+          pickupTime.disabled = branchSelect.disabled = false;
+          confirmPickup.disabled = document.getElementById('pickup-back').disabled = false;
+          confirmPickup.textContent = 'Generate ABA QR';
           state.checkoutInFlight = false;
           renderCart();
         }
@@ -1047,7 +1107,8 @@
       }
 
       const checkoutBtn = document.getElementById('tg-checkout-btn');
-      if (checkoutBtn) checkoutBtn.addEventListener('click', handleCheckout);
+      if (checkoutBtn) checkoutBtn.addEventListener('click', openPickup);
+      document.getElementById('pickup-form').addEventListener('submit', handleCheckout);
 
       const verifyBtn = document.getElementById('tg-verify-btn');
       if (verifyBtn) verifyBtn.addEventListener('click', () => verifyActiveOrder(true));
