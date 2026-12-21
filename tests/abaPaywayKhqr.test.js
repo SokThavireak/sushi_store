@@ -653,6 +653,22 @@ function createStubAbaClient({ qrDelayMs = 0, failGenerate = false, checkHandler
 // ============================================================================
 // AC2: Official Signed ABA Sandbox Payloads & Key Hygiene
 // ============================================================================
+test("PayWay environment selects matching endpoints and keeps credentials together", () => {
+  const env = {
+    PAYWAY_MERCHANT_ID: "merchant",
+    PAYWAY_API_KEY: "test-key",
+    PAYWAY_MODE: "sandbox",
+    PAYWAY_API_URL: DEFAULT_ABA_SANDBOX_BASE_URL + "/api/payment-gateway/v1/payments/generate-qr",
+  };
+  const config = getAbaConfig(env);
+  assert.equal(config.isConfigured, true);
+  assert.equal(config.generateQrUrl, env.PAYWAY_API_URL);
+  assert.equal(config.checkTransactionUrl, DEFAULT_ABA_SANDBOX_BASE_URL + "/api/payment-gateway/v1/payments/check-transaction-2");
+  assert.equal(getAbaConfig({ ...env, PAYWAY_MODE: "production" }).isConfigured, false);
+  assert.equal(getAbaConfig({ ...env, PAYWAY_MODE: "production", PAYWAY_API_URL: "" }).baseUrl, "https://checkout.payway.com.kh");
+  assert.equal(getAbaConfig({ ...env, PAYWAY_API_KEY: "", ABA_API_KEY: "legacy" }).isConfigured, false);
+});
+
 test("AC2: ABA config defaults to sandbox and generate-qr/check-transaction-2 signatures match spec", () => {
   const cfg = getAbaConfig(DUMMY_ENV);
   assert.equal(cfg.baseUrl, DEFAULT_ABA_SANDBOX_BASE_URL);

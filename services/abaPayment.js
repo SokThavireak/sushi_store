@@ -43,12 +43,30 @@ export function normalizeAmount(amount) {
  * Never returns or logs API keys in client-facing responses.
  */
 export function getAbaConfig(env = process.env) {
-  const merchantId = (env.ABA_MERCHANT_ID || "").trim();
-  const apiKey = (env.ABA_API_KEY || "").trim();
+  const usePayway = Boolean(env.PAYWAY_MERCHANT_ID?.trim() || env.PAYWAY_API_KEY?.trim());
+  const merchantId = ((usePayway ? env.PAYWAY_MERCHANT_ID : env.ABA_MERCHANT_ID) || "").trim();
+  const apiKey = ((usePayway ? env.PAYWAY_API_KEY : env.ABA_API_KEY) || "").trim();
+  const mode = env.PAYWAY_MODE?.trim().toLowerCase();
+  const apiUrl = env.PAYWAY_API_URL?.trim();
+  const production = "https://checkout.payway.com.kh";
+  let valid = true;
   const rawBase = (env.ABA_BASE_URL || "").trim();
 
   let baseUrl = DEFAULT_ABA_SANDBOX_BASE_URL;
-  if (rawBase) {
+  if (mode || apiUrl || usePayway) {
+    const live = mode === "production" || mode === "live";
+    valid = !mode || mode === "sandbox" || live;
+    baseUrl = live ? production : DEFAULT_ABA_SANDBOX_BASE_URL;
+    if (apiUrl) {
+      try {
+        const { origin } = new URL(apiUrl);
+        valid &&= mode ? origin === baseUrl : [production, DEFAULT_ABA_SANDBOX_BASE_URL].includes(origin);
+        if (valid) baseUrl = origin;
+      } catch {
+        valid = false;
+      }
+    }
+  } else if (rawBase) {
     baseUrl = rawBase.replace(/\/+$/, "");
   } else if (env.ABA_API_URL) {
     try {
@@ -70,7 +88,7 @@ export function getAbaConfig(env = process.env) {
     checkTransactionUrl: `${baseUrl}${ABA_CHECK_TRANSACTION_PATH}`,
     appBaseUrl,
     lifetimeMinutes,
-    isConfigured: Boolean(merchantId && apiKey),
+    isConfigured: Boolean(valid && merchantId && apiKey),
   };
 }
 
