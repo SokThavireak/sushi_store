@@ -300,6 +300,7 @@
           <a
             id="tg-aba-deeplink-btn"
             href="#"
+            target="_blank" rel="noopener noreferrer"
             class="hidden w-full py-3.5 bg-gold text-[#0B0C10] text-xs font-semibold uppercase tracking-[0.22em] flex items-center justify-center gap-2"
           >
             <i class="fa-solid fa-mobile-screen-button"></i>
@@ -311,7 +312,7 @@
           </div>
 
           <p class="text-[11px] text-sand-muted">
-            Paying on this phone? Tap <strong>Open in ABA Mobile</strong>, then return to Telegram. Paying on another device? Scan the KHQR above.
+            On your phone, tap <strong>Open in ABA Mobile</strong> and approve the payment. On a computer, scan the QR with your phone. Return here to check the result.
           </p>
 
           <button
@@ -740,12 +741,13 @@
         if (textEl) textEl.textContent = order.message || 'Open ABA Mobile on this phone or scan the KHQR code with a second device.';
         if (controls) controls.classList.remove('hidden');
 
-        const deepLink = order.payment && order.payment.abapayDeeplink ? order.payment.abapayDeeplink : null;
+        const mobilePath = order.payment?.mobilePath;
         if (deepLinkBtn) {
-          if (deepLink) {
-            deepLinkBtn.href = deepLink;
+          if (mobilePath?.startsWith('/aba-mobile.html#')) {
+            deepLinkBtn.href = new URL(mobilePath, window.location.origin).href;
             deepLinkBtn.classList.remove('hidden');
           } else {
+            deepLinkBtn.removeAttribute('href');
             deepLinkBtn.classList.add('hidden');
           }
         }
@@ -1124,9 +1126,13 @@
             e.preventDefault();
             return;
           }
-          if (tg && typeof tg.openLink === 'function') {
-            e.preventDefault();
-            tg.openLink(href);
+          if (tg?.initData && typeof tg.openLink === 'function') {
+            try {
+              tg.openLink(href);
+              e.preventDefault();
+            } catch {
+              // Allow the normal HTTPS link to open on older Telegram clients.
+            }
           }
         });
       }

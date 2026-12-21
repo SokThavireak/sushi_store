@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>ABA Mobile · Murakami</title>
+  <style>
+    body{margin:0;background:#0b0c10;color:#eee9e1;display:grid;min-height:100svh;place-items:center;font:16px/1.55 system-ui,sans-serif}
+    main{width:min(86%,24rem);text-align:center}small{letter-spacing:.26em;color:#cbaa7e}
+    h1{font:normal 2rem Georgia,serif;margin:1rem 0}p{color:#bcbcc4}
+    a{display:block;background:#cbaa7e;padding:1rem;color:#101116;text-decoration:none;font-weight:650}
+    [hidden]{display:none}
+  </style>
+</head>
+<body>
+  <main>
+    <small>MURAKAMI</small>
+    <h1>ABA Mobile</h1>
+    <p id="status" role="status">Checking your payment request…</p>
+    <a hidden id="launch">Open ABA Mobile</a>
+    <p>Return to Telegram to check payment status. On a computer, scan the QR in Telegram with your phone.</p>
+  </main>
+  <script>
+    async function launchABA() {
+      const token = location.hash.slice(1);
+      history.replaceState(null, '', location.pathname);
+      const status = document.getElementById('status');
+      const launch = document.getElementById('launch');
+      try {
+        const response = await fetch('/api/tg/aba-mobile', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token }), credentials: 'omit'
+        });
+        if (!response.ok) {
+          status.textContent = 'This payment link is unavailable. Check your order in Telegram before trying again.';
+          return;
+        }
+        const { link, amount, currency } = await response.json();
+        if (!link.startsWith('abamobilebank://ababank.com?type=payway&qrcode=')) throw new Error();
+        status.textContent = 'Confirm ' + currency + ' ' + amount + ' in ABA Mobile. If the app doesn’t open, tap below.';
+        launch.href = link;
+        launch.hidden = false;
+        if (/Android|iPhone|iPad|iPod/i.test(navigator.userAgent)) {
+          try { location.assign(link); } catch { /* Browser requires a tap. */ }
+        }
+      } catch {
+        status.textContent = 'Unable to check this payment. Return to Telegram and try again.';
+      }
+    }
+    launchABA();
+  </script>
+</body>
+</html>

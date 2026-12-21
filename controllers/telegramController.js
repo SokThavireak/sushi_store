@@ -45,7 +45,48 @@ function getPaymentAvailability(pool, env) {
   };
 }
 
-function sanitizePaymentForOrder(order, rawTx) {
+// External browsers do not share Telegram's authenticated session. Scope the
+// handoff to one transaction, and keep the token out of HTTP URLs and logs.
+function mobileProof(tranId, env) {
+  const secret = getTelegramConfig(env).sessionSecret;
+  return secret ? crypto.createHmac("sha256", secret).update("aba-mobile:" + tranId).digest("base64url") : null;
+}
+
+function withMobileLink(payment, env) {
+  if (!payment?.abapayDeeplink || !payment.tranId) return payment;
+  const proof = mobileProof(payment.tranId, env);
+  if (!proof) return payment;
+  return { ...payment, mobilePath: `/aba-mobile.html#${payment.tranId}.${proof}` };
+}
+
+export async function resolveAbaMobile(req, res) {
+  res.setHeader("Cache-Control", "no-store");
+  const match = /^([A-Za-z0-9]{1,20})\.([A-Za-z0-9_-]{43})$/.exec(String(req.body?.token || ""));
+  const expected = match && mobileProof(match[1], req.env || process.env);
+  if (!expected || !crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(match[2]))) {
+    return res.sendStatus(403);
+  }
+  try {
+    const { rows } = await req.pool.query(
+      `SELECT pt.abapay_deeplink, pt.amount, pt.currency
+         FROM payment_transactions pt JOIN orders o ON o.id = pt.order_id
+        WHERE pt.tran_id = $1 AND pt.status = 'PENDING' AND pt.expires_at > NOW()
+          AND o.order_channel = 'online' AND o.payment_status = 'PENDING'
+          AND o.status = 'Awaiting Payment' AND pt.amount = o.total_price
+          AND pt.currency = o.currency AND pt.provider = 'ABA_PAYWAY'`,
+      [match[1]]
+    );
+    const tx = rows[0];
+    if (!tx?.abapay_deeplink?.startsWith("abamobilebank://ababank.com?type=payway&qrcode=")) {
+      return res.sendStatus(410);
+    }
+    return res.json({ link: tx.abapay_deeplink, amount: Number(tx.amount).toFixed(2), currency: tx.currency });
+  } catch {
+    return res.sendStatus(503);
+  }
+}
+
+function sanitizePaymentForOrder(order, rawTx, env) {
   if (!rawTx) return null;
   const serialized = serializePaymentForClient(rawTx);
   if (isOrderPaymentSettled(order) || !isOrderEligibleForKitchenRelease(order)) {
@@ -56,7 +97,7 @@ function sanitizePaymentForOrder(order, rawTx) {
       abapayDeeplink: null,
     };
   }
-  return serialized;
+  return withMobileLink(serialized, env);
 }
 
 async function loadCustomerCart(pool, userId) {
@@ -97,7 +138,7 @@ async function loadCustomerCart(pool, userId) {
   };
 }
 
-async function loadActiveOnlineOrder(pool, userId) {
+async function loadActiveOnlineOrder(pool, userId, env) {
   if (!pool || pool.isMock) return null;
   try {
     const orderRes = await pool.query(
@@ -131,7 +172,7 @@ async function loadActiveOnlineOrder(pool, userId) {
       releasedToKitchenAt: order.released_to_kitchen_at || null,
       needsReconciliation: isOrderPaidNeedingReconciliation(order),
       createdAt: order.created_at || null,
-      payment: sanitizePaymentForOrder(order, tx),
+      payment: sanitizePaymentForOrder(order, tx, env),
     };
   } catch {
     return null;
@@ -416,7 +457,7 @@ export const getTelegramBootstrap = async (req, res) => {
       pool.query("SELECT id, name FROM categories ORDER BY id ASC"),
       pool.query("SELECT id, name, status, hours_mon_fri, hours_sat_sun FROM locations WHERE status = 'Open' ORDER BY id ASC"),
       loadCustomerCart(pool, req.tgUser.id),
-      loadActiveOnlineOrder(pool, req.tgUser.id),
+      loadActiveOnlineOrder(pool, req.tgUser.id, env),
     ]);
 
     const availability = getPaymentAvailability(pool, env);
@@ -631,6 +672,7 @@ export const createTelegramOrder = async (req, res) => {
       ...(req.auditLogger ? { auditLogger: req.auditLogger } : {}),
     });
 
+    if (result.payload.payment) result.payload.payment = withMobileLink(result.payload.payment, env);
     return res.status(result.statusCode).json(result.payload);
   } catch (err) {
     console.error("[TELEGRAM_CREATE_ORDER_ERROR]", err.message);
@@ -677,7 +719,7 @@ export const listTelegramOrders = async (req, res) => {
         releasedToKitchenAt: order.released_to_kitchen_at || null,
         needsReconciliation: isOrderPaidNeedingReconciliation(order),
         createdAt: order.created_at || null,
-        payment: sanitizePaymentForOrder(order, tx),
+        payment: sanitizePaymentForOrder(order, tx, req.env || process.env),
       });
     }
 
@@ -728,7 +770,7 @@ export const getTelegramOrderStatus = async (req, res) => {
       paid: isOrderPaymentSettled(order),
       releasedToKitchenAt: order.released_to_kitchen_at || null,
       needsReconciliation: isOrderPaidNeedingReconciliation(order),
-      payment: sanitizePaymentForOrder(order, tx),
+      payment: sanitizePaymentForOrder(order, tx, req.env || process.env),
     });
   } catch (err) {
     console.error("[TELEGRAM_ORDER_STATUS_ERROR]", err.message);
@@ -766,6 +808,7 @@ export const verifyTelegramOrderPayment = async (req, res) => {
       ...(req.auditLogger ? { auditLogger: req.auditLogger } : {}),
     });
 
+    if (result.payload.payment) result.payload.payment = withMobileLink(result.payload.payment, env);
     return res.status(result.statusCode).json(result.payload);
   } catch (err) {
     console.error("[TELEGRAM_VERIFY_ORDER_ERROR]", err.message);

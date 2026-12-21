@@ -37,6 +37,7 @@ import {
 } from "./controllers/orderController.js";
 import {
   renderTelegramMiniApp,
+  resolveAbaMobile,
   handleTelegramWebhook,
   authenticateTelegramCustomer,
   authenticateTelegramSession,
@@ -174,6 +175,7 @@ app.post("/api/payments/aba/callback", paymentRateLimiter, handleAbaCallback);
 
 // TELEGRAM MINI APP & BOT ROUTES (SUSHI-TG-001)
 app.get("/tg", renderTelegramMiniApp);
+app.post("/api/tg/aba-mobile", paymentRateLimiter, resolveAbaMobile);
 app.post("/api/telegram/webhook", handleTelegramWebhook);
 app.post("/api/tg/auth", authRateLimiter, authenticateTelegramSession);
 app.get("/api/tg/bootstrap", authenticateTelegramCustomer, getTelegramBootstrap);

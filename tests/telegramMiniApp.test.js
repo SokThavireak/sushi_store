@@ -18,6 +18,7 @@ import { updateStaffOrderStatusAtomically } from "../services/paymentWorkflow.js
 import {
   handleTelegramWebhook,
   renderTelegramMiniApp,
+  resolveAbaMobile,
   authenticateTelegramCustomer,
   authenticateTelegramSession,
   getTelegramBootstrap,
@@ -29,6 +30,49 @@ import {
   getTelegramOrderStatus,
   verifyTelegramOrderPayment,
 } from "../controllers/telegramController.js";
+
+test("ABA Mobile links require a valid transaction proof and a pending PayWay destination", async () => {
+  const env = { SESSION_SECRET: "test-secret" };
+  const proof = crypto.createHmac("sha256", env.SESSION_SECRET).update("aba-mobile:SS123").digest("base64url");
+  const link = "abamobilebank://ababank.com?type=payway&qrcode=TEST";
+  const row = { abapay_deeplink: link, amount: "5.50", currency: "USD" };
+  let rows = [row];
+  let calls = 0;
+  const pool = { async query(sql, params) {
+    calls++;
+    assert.deepEqual(params, ["SS123"]);
+    assert.match(sql, /expires_at > NOW\(\)/);
+    assert.match(sql, /o.payment_status = 'PENDING'/);
+    return { rows };
+  } };
+  const res = { setHeader() {}, sendStatus: n => n, json: data => data };
+  const resolve = token => resolveAbaMobile({ body: { token }, pool, env }, res);
+  assert.equal(await resolve("SS456." + proof), 403);
+  assert.equal(calls, 0);
+  assert.equal((await resolve("SS123." + proof)).link, link);
+  rows = [];
+  assert.equal(await resolve("SS123." + proof), 410);
+  rows = [{ ...row, abapay_deeplink: "https://example.org" }];
+  assert.equal(await resolve("SS123." + proof), 410);
+});
+
+test("ABA handoff tries the native link on a phone and retains a tap fallback", async () => {
+  const html = fs.readFileSync("public/aba-mobile.html", "utf8");
+  const link = "abamobilebank://ababank.com?type=payway&qrcode=TEST";
+  for (const userAgent of ["iPhone", "Android", "Windows"]) {
+    const launch = { hidden: true };
+    let opened;
+    await vm.runInNewContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], {
+      location: { hash: "#test", pathname: "/aba-mobile.html", assign(url) { opened = url; throw Error(); } },
+      history: { replaceState() {} }, navigator: { userAgent },
+      document: { getElementById: id => id === "launch" ? launch : {} },
+      fetch: async () => ({ ok: true, json: async () => ({ link, amount: "5.50", currency: "USD" }) }),
+    });
+    assert.equal(opened, userAgent === "Windows" ? undefined : link);
+    assert.equal(launch.href, link);
+    assert.equal(launch.hidden, false);
+  }
+});
 
 test("Only the Telegram Mini App can be framed, including its trailing slash URL", async (t) => {
   const app = express();
@@ -938,6 +982,7 @@ test("SUSHI-TG-001: Reuses ABA KHQR workflow for same-phone deep link + KHQR ima
   );
   assert.equal(checkout1.statusCode, 201);
   assert.ok(checkout1.body.payment.abapayDeeplink.startsWith("abamobilebank://"));
+  assert.match(checkout1.body.payment.mobilePath, /^\/aba-mobile\.html#[A-Za-z0-9]+\.[\w-]{43}$/);
   assert.ok(checkout1.body.payment.qrImage.startsWith("data:image/png;base64,"));
   const orderId = checkout1.body.orderId;
   const tranId = checkout1.body.payment.tranId;
