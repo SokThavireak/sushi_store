@@ -45,10 +45,15 @@
       <tbody class="divide-y divide-gray-100 dark:divide-gray-800 text-sm">
         <% if (refundCases && refundCases.length > 0) { %>
           <% refundCases.forEach(rc => { %>
-            <tr data-refund-case-id="<%= rc.id %>" data-order-id="<%= rc.orderId %>" data-refund-status="<%= rc.status %>" class="hover:bg-gray-50/70 dark:hover:bg-gray-800/40">
+            <tr data-refund-case-id="<%= rc.id %>" data-order-id="<%= rc.orderId %>" data-refund-status="<%= rc.status %>" data-case-type="<%= rc.caseType || 'SALES_REFUND' %>" class="hover:bg-gray-50/70 dark:hover:bg-gray-800/40">
               <td class="p-4 font-mono font-bold text-gray-800 dark:text-white">
                 #<%= rc.orderId %>
                 <span class="block text-[11px] font-normal text-gray-400">Case #<%= rc.id %></span>
+                <% if (rc.caseType === 'EXCESS_PAYMENT') { %>
+                  <span class="inline-block mt-1 px-2 py-0.5 rounded-full text-[10px] font-sans font-bold bg-rose-100 dark:bg-rose-900/40 text-rose-700 dark:text-rose-300">Excess Collection</span>
+                <% } else { %>
+                  <span class="inline-block mt-1 px-2 py-0.5 rounded-full text-[10px] font-sans font-bold bg-indigo-100 dark:bg-indigo-900/40 text-indigo-700 dark:text-indigo-300">Cancellation Refund</span>
+                <% } %>
               </td>
               <td class="p-4">
                 <div class="font-semibold text-gray-800 dark:text-gray-200"><%= rc.branch %></div>
