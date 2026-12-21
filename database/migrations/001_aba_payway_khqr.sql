@@ -39,9 +39,20 @@ CREATE TABLE IF NOT EXISTS payment_transactions (
 CREATE INDEX IF NOT EXISTS idx_payment_transactions_order_id
   ON payment_transactions (order_id);
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_tx_unique_active_order
-  ON payment_transactions (order_id)
-  WHERE status IN ('PENDING', 'APPROVED');
+DO $$
+BEGIN
+  -- Only create legacy single-active-tx index when migration 011's split indexes are not yet present.
+  -- Allows rerunning the full 001-011 migration sequence safely on already-upgraded DBs with multiple APPROVED excess rows.
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_indexes
+    WHERE schemaname = current_schema()
+      AND indexname = 'idx_payment_tx_unique_order_payment_approved'
+  ) THEN
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_tx_unique_active_order
+      ON payment_transactions (order_id)
+      WHERE status IN ('PENDING', 'APPROVED');
+  END IF;
+END $$;
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_unique_active_online_fingerprint
   ON orders (user_id, checkout_fingerprint)

@@ -6,7 +6,9 @@ import vm from "node:vm";
 import os from "node:os";
 import { execFileSync, spawnSync } from "node:child_process";
 import ejs from "ejs";
+import express from "express";
 import pgPkg from "pg";
+import adminController from "../controllers/adminController.js";
 import {
   settleDineInCashOrder,
   verifyDineInKhqrPayment,
@@ -175,10 +177,13 @@ async function createDisposablePgCluster() {
       ip VARCHAR(100),
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
-    INSERT INTO locations (id, name, address) VALUES (1, 'Murakami Central', '123 Central Ave');
+    INSERT INTO locations (id, name, address) VALUES
+      (1, 'Murakami Central', '123 Central Ave'),
+      (2, 'Murakami Riverside', '456 River Rd');
     INSERT INTO users (id, email, role, assigned_location_id) VALUES
       (50, 'cashier.central@opulent.com', 'cashier', 1),
-      (51, 'manager.central@opulent.com', 'store_manager', 1);
+      (51, 'manager.central@opulent.com', 'store_manager', 1),
+      (52, 'cashier.riverside@opulent.com', 'cashier', 2);
     INSERT INTO products (id, name, category, price) VALUES (1, 'Salmon Maki', 'Sushi', 11.00);
   `);
 
@@ -194,6 +199,7 @@ async function createDisposablePgCluster() {
   return {
     pool,
     verifyPool,
+    migrationFiles,
     async cleanup() {
       await pool.end();
       await verifyPool.end();
@@ -288,7 +294,75 @@ test("F2 Primary $22 Case (PostgreSQL + Cashier Refund Queue UI): $11 cash cance
   assert.match(renderedHtml, /Excess Collection/);
   assert.match(renderedHtml, /LATEKHQR_22_A/);
 
-  // 4. Replay the SAME KHQR approval -> total MUST stay $22.00 in PG and Cashier UI
+  // 4. Authenticated browser navigation: click actual Refund Queue link from orders.ejs modal -> GET /admin/refunds
+  const app = express();
+  app.set("view engine", "ejs");
+  app.set("views", path.resolve("views"));
+  let activeSessionUser = cashier;
+  app.use((req, res, next) => {
+    req.pool = pg.verifyPool;
+    req.user = activeSessionUser;
+    req.isAuthenticated = () => true;
+    next();
+  });
+  app.use("/", adminController);
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  // Execute actual orders.ejs script to obtain the duplicate warning modal link, then navigate to it
+  const { sandbox: navSandbox, swalCalls: navSwals } = loadOrdersCashierScript({
+    async fetchImpl(url) {
+      if (url.includes("/api/staff/checkout/")) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { success: true, method: "ABA_KHQR", payment: { tranId: "LATEKHQR_22_A", qrImage: "" } };
+          },
+        };
+      }
+      return {
+        ok: false,
+        status: 409,
+        async json() {
+          return late1.payload;
+        },
+      };
+    },
+  });
+  await navSandbox.processPayment(order.id, "ABA_KHQR", false);
+  await new Promise((r) => setImmediate(r));
+  const dupModal = navSwals.find((c) => c.title === "Duplicate KHQR Payment Received");
+  assert.ok(dupModal, "Duplicate warning modal must render");
+  const hrefMatch = dupModal.html.match(/href="([^"]+)"/);
+  assert.ok(hrefMatch, "Duplicate warning modal must include a Refund Queue link");
+  const clickedHref = hrefMatch[1];
+  assert.equal(clickedHref, "/admin/refunds");
+
+  // Click the actual link as authenticated Branch A cashier and verify destination URL + rendered $22 queue
+  const navRes = await fetch(`${baseUrl}${clickedHref}`);
+  assert.equal(navRes.status, 200, "Clicked Refund Queue link must return HTTP 200");
+  assert.equal(new URL(navRes.url).pathname, "/admin/refunds", "Final URL must be /admin/refunds");
+  const navHtml = await navRes.text();
+  assert.match(navHtml, /Branch Refund Queue/);
+  assert.match(navHtml, /Pending:\s*2\s*\(\$22\.00\)/);
+  assert.match(navHtml, /Cancellation Refund/);
+  assert.match(navHtml, /Excess Collection/);
+  assert.match(navHtml, /LATEKHQR_22_A/);
+
+  // Branch isolation check: Branch B cashier visiting /admin/refunds sees Pending: 0 ($0.00) and no Branch A cases
+  activeSessionUser = { id: 52, role: "cashier", email: "cashier.riverside@opulent.com", assigned_location_id: 2 };
+  const otherBranchRes = await fetch(`${baseUrl}/admin/refunds`);
+  assert.equal(otherBranchRes.status, 200);
+  const otherBranchHtml = await otherBranchRes.text();
+  assert.match(otherBranchHtml, /Pending:\s*0\s*\(\$0\.00\)/);
+  assert.doesNotMatch(otherBranchHtml, /LATEKHQR_22_A/);
+  activeSessionUser = cashier;
+
+  // 5. Replay the SAME KHQR approval -> total MUST stay $22.00 in PG and Cashier UI
   const replay1 = await verifyDineInKhqrPayment({
     pool: pg.pool,
     orderId: order.id,
@@ -302,7 +376,7 @@ test("F2 Primary $22 Case (PostgreSQL + Cashier Refund Queue UI): $11 cash cance
   assert.equal(queueAfterReplay.summary.pendingCount, 2);
   assert.equal(queueAfterReplay.summary.pendingAmount, "22.00");
 
-  // 5. Genuinely distinct 2nd KHQR approval -> recorded as a separate collection without creating another sale
+  // 6. Genuinely distinct 2nd KHQR approval -> recorded as a separate collection without creating another sale
   await pg.pool.query(
     `INSERT INTO payment_transactions (order_id, provider, payment_option, tran_id, merchant_id, amount, currency, status)
      VALUES ($1, 'ABA_PAYWAY', 'abapay_khqr', 'LATEKHQR_22_B', $2, 11.00, 'USD', 'EXPIRED')`,
@@ -324,6 +398,39 @@ test("F2 Primary $22 Case (PostgreSQL + Cashier Refund Queue UI): $11 cash cance
   const queueAfterDistinct = await fetchBranchRefundQueue(pg.verifyPool, {}, cashier);
   assert.equal(queueAfterDistinct.summary.pendingCount, 3);
   assert.equal(queueAfterDistinct.summary.pendingAmount, "33.00");
+
+  // 7. Complete 001-011 migration rerun on already-upgraded DB with 2 distinct APPROVED payments on the same order
+  const captureSnapshot = async () => ({
+    payments: (
+      await pg.verifyPool.query(
+        "SELECT id, order_id, tran_id, status, classification, refund_case_id, amount::text FROM payment_transactions WHERE order_id = $1 ORDER BY id ASC",
+        [order.id]
+      )
+    ).rows,
+    receiptCount: Number(
+      (await pg.verifyPool.query("SELECT count(*)::int AS c FROM customer_receipts WHERE order_id = $1", [order.id])).rows[0].c
+    ),
+    liabilities: (
+      await pg.verifyPool.query(
+        "SELECT id, order_id, case_type, original_payment_method, original_tran_id, amount_owed::text, status, source_payment_transaction_id FROM refund_cases WHERE order_id = $1 ORDER BY id ASC",
+        [order.id]
+      )
+    ).rows,
+  });
+
+  const beforeRerun = await captureSnapshot();
+  assert.equal(beforeRerun.payments.length, 2);
+  assert.equal(beforeRerun.payments.filter((p) => p.status === "APPROVED").length, 2);
+  assert.equal(beforeRerun.receiptCount, 1);
+  assert.equal(beforeRerun.liabilities.length, 3);
+
+  for (const file of pg.migrationFiles) {
+    const sql = fs.readFileSync(path.resolve("database/migrations", file), "utf8");
+    await pg.pool.query(sql);
+  }
+
+  const afterRerun = await captureSnapshot();
+  assert.deepEqual(afterRerun, beforeRerun, "Full 001-011 rerun must preserve payment identities, sale count, and liabilities");
 });
 
 function loadOrdersCashierScript({ fetchImpl }) {
@@ -423,7 +530,7 @@ test("F2 Browser / Cashier UI (R4, R1, R5, R7): duplicate stops polling with cas
     assert.ok(warning, "R4: Cashier duplicate warning modal must appear");
     assert.match(warning.html, /REFUND-CASE-7/);
     assert.match(warning.html, /\$11\.00 USD/);
-    assert.match(warning.html, /href="\/admin\/orders\/refunds"/);
+    assert.match(warning.html, /href="\/admin\/refunds"/);
     assert.match(warning.html, /already settled via Cash/);
   }
 

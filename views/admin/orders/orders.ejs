@@ -741,7 +741,7 @@
                                         <p>${vData.error || 'Payment was received for an already-settled order.'}</p>
                                         <p class="font-semibold text-amber-600">Reconciliation Case: <span class="font-mono">${caseRef}</span>${amt ? ` (${amt})` : ''}</p>
                                         ${vData.payment && vData.payment.tranId ? `<p class="text-xs font-mono text-gray-500">ABA Ref: ${vData.payment.tranId}</p>` : ''}
-                                        <p class="text-xs text-gray-500">Review and return the excess payment in the <a href="/admin/orders/refunds" class="text-amber-600 underline font-semibold">Refund Queue</a>.</p>
+                                        <p class="text-xs text-gray-500">Review and return the excess payment in the <a href="/admin/refunds" class="text-amber-600 underline font-semibold">Refund Queue</a>.</p>
                                     </div>`,
                                     icon: 'warning',
                                     confirmButtonColor: '#f59e0b',
