@@ -191,7 +191,8 @@ export function buildGenerateQrPayload({
     req_time: reqTime,
     merchant_id: config.merchantId,
     tran_id: tranId,
-    amount: normalized.numeric,
+    // PayWay verifies the exact signed text. JSON numbers drop trailing zeros.
+    amount: normalized.formatted,
     items: encodedItems,
     first_name: firstName,
     last_name: lastName,

@@ -1266,8 +1266,9 @@ export async function createOrderFromCart({
           // Provider failed BEFORE QR issuance -> rollback order & preserve cart!
           await client.query("ROLLBACK");
           inTransaction = false;
+          const providerCode = /^\d{1,6}$/.test(providerErr.providerCode) ? providerErr.providerCode : "unknown";
           console.error(
-            `[ABA_QR_ISSUE_FAILED] orderId=${order.id} code=${providerErr.code || "UNKNOWN"}`
+            `[ABA_QR_ISSUE_FAILED] orderId=${order.id} code=${providerErr.code || "UNKNOWN"} providerCode=${providerCode}`
           );
           return {
             statusCode: 503,

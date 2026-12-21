@@ -9,6 +9,7 @@ import ejs from "ejs";
 import {
   DEFAULT_ABA_SANDBOX_BASE_URL,
   buildGenerateQrPayload,
+  generateAbaKhqr,
   buildCheckTransactionPayload,
   evaluateAbaCheckResponse,
   getAbaConfig,
@@ -698,7 +699,7 @@ test("AC2: ABA config defaults to sandbox and generate-qr/check-transaction-2 si
 
   assert.equal(qrPayload.payment_option, "abapay_khqr");
   assert.equal(qrPayload.currency, "USD");
-  assert.equal(qrPayload.amount, 10);
+  assert.equal(qrPayload.amount, "10.00");
   assert.equal(qrPayload.hash, expectedQrHash);
 
   const checkPayload = buildCheckTransactionPayload({
@@ -814,6 +815,27 @@ test("AC1: Online checkout rejects Cash/alternate methods, preserves staff count
 // ============================================================================
 // AC3: Strict check-transaction-2 Fixtures & Direct Confirm Rejection
 // ============================================================================
+test("PayWay receives the exact USD amount used for signing, including trailing zeros", async () => {
+  for (const [amount, expected] of [[20, "20.00"], [5.5, "5.50"], [3.25, "3.25"]]) {
+    let sent;
+    await generateAbaKhqr({ tranId: "SS100TEST01", amount }, {
+      env: DUMMY_ENV,
+      fetchImpl: async (_, options) => {
+        sent = JSON.parse(options.body);
+        return { ok: true, json: async () => ({ status: { code: "0" }, qrImage: "test" }) };
+      },
+    });
+    assert.equal(sent.amount, expected);
+    const signed = [
+      sent.req_time, sent.merchant_id, sent.tran_id, sent.amount, sent.items,
+      sent.first_name, sent.last_name, sent.email, sent.phone, sent.purchase_type,
+      sent.payment_option, sent.callback_url, sent.return_deeplink, sent.currency,
+      sent.custom_fields, sent.return_params, sent.payout, sent.lifetime, sent.qr_image_template,
+    ].join("");
+    assert.equal(sent.hash, crypto.createHmac("sha512", DUMMY_ENV.ABA_API_KEY).update(signed).digest("base64"));
+  }
+});
+
 test("AC3: evaluateAbaCheckResponse enforces echoed status.tran_id/data.tran_id, exact amount, currency, and APPROVED", () => {
   const expectedTx = { tran_id: "SS100ABC123", amount: 10.0, currency: "USD" };
 
