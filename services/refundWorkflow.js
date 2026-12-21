@@ -99,6 +99,7 @@ export function formatRefundCaseForDisplay(row) {
     refundedAmount: Number(row.refunded_amount || 0).toFixed(2),
     currency: row.currency || DEFAULT_CURRENCY,
     isPartial: Boolean(row.is_partial),
+    caseType: row.case_type || "SALES_REFUND",
     status,
     statusLabel,
     customerStatus,
@@ -748,13 +749,17 @@ export async function completeRefundCase({
         };
       }
 
+      const isExcessCase =
+        String(refundCase.case_type || "SALES_REFUND").toUpperCase() === "EXCESS_PAYMENT";
+      const payoutType = isExcessCase ? "EXCESS_PAYMENT_RETURN" : "SALES_REFUND";
+
       const payoutRes = await client.query(
         `INSERT INTO refund_payouts (
            refund_case_id, order_id, branch, amount, currency, refund_method,
            confirmation_reference, evidence_note, cash_drawer_id,
-           operator_id, operator_role, operator_email, idempotency_key
+           operator_id, operator_role, operator_email, idempotency_key, payout_type
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
          RETURNING *`,
         [
           refundCase.id,
@@ -770,14 +775,17 @@ export async function completeRefundCase({
           role,
           actor.email || null,
           idempotencyKey || null,
+          payoutType,
         ]
       );
       const payoutRow = payoutRes.rows[0];
       const newTotalRefundedCents = alreadyRefundedCents + payoutCents;
+      const remainingOwedCents = Math.max(0, paidCents - newTotalRefundedCents);
 
       const updatedCaseRes = await client.query(
         `UPDATE refund_cases
          SET refunded_amount = $2,
+             amount_owed = $10,
              status = 'COMPLETED',
              is_partial = $3,
              refund_method = $4,
@@ -800,23 +808,28 @@ export async function completeRefundCase({
           cleanDrawer || null,
           String(actor.id),
           actor.email || null,
+          centsToDecimal(remainingOwedCents).toFixed(2),
         ]
       );
 
-      // Preserve original sale (total_price, payment_status, paid_at) and mark order Refunded
-      const updatedOrderRes = await client.query(
-        `UPDATE orders
-         SET status = 'Refunded'
-         WHERE id = $1
-         RETURNING *`,
-        [lockedOrder.id]
-      );
+      // Preserve genuine sale (orders.status, payment_status, payment_method, customer_receipts)
+      // when returning an excess duplicate payment! Only mark orders.status='Refunded' for sales refunds.
+      let updatedOrder = lockedOrder;
+      if (!isExcessCase) {
+        const updatedOrderRes = await client.query(
+          `UPDATE orders
+           SET status = 'Refunded'
+           WHERE id = $1
+           RETURNING *`,
+          [lockedOrder.id]
+        );
+        updatedOrder = updatedOrderRes.rows[0] || lockedOrder;
+      }
 
       await client.query("COMMIT");
       inTransaction = false;
 
       const updatedCase = updatedCaseRes.rows[0] || refundCase;
-      const updatedOrder = updatedOrderRes.rows[0] || lockedOrder;
 
       await auditLogger(pool, {
         userId: actor.id,

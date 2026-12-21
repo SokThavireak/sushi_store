@@ -727,6 +727,42 @@
                                     icon: 'success',
                                     confirmButtonColor: '#10b981',
                                 }).then(() => window.location.reload());
+                            } else if (vData.duplicatePaymentDetected || (vRes.status === 409 && vData.excessPaymentLiability)) {
+                                stopKhqrPoll();
+                                const caseRef = vData.excessPaymentLiability
+                                    ? `REFUND-CASE-${vData.excessPaymentLiability.id}`
+                                    : (vData.refundCaseId ? `REFUND-CASE-${vData.refundCaseId}` : 'Reconciliation Required');
+                                const amt = vData.excessPaymentLiability
+                                    ? `$${vData.excessPaymentLiability.amountOwed} ${vData.excessPaymentLiability.currency || 'USD'}`
+                                    : '';
+                                Swal.fire({
+                                    title: 'Duplicate KHQR Payment Received',
+                                    html: `<div class="text-left text-sm space-y-2">
+                                        <p>${vData.error || 'Payment was received for an already-settled order.'}</p>
+                                        <p class="font-semibold text-amber-600">Reconciliation Case: <span class="font-mono">${caseRef}</span>${amt ? ` (${amt})` : ''}</p>
+                                        ${vData.payment && vData.payment.tranId ? `<p class="text-xs font-mono text-gray-500">ABA Ref: ${vData.payment.tranId}</p>` : ''}
+                                        <p class="text-xs text-gray-500">Open the Refund Queue to review and return the excess payment.</p>
+                                    </div>`,
+                                    icon: 'warning',
+                                    confirmButtonColor: '#f59e0b',
+                                    confirmButtonText: 'Acknowledge',
+                                }).then(() => window.location.reload());
+                            } else if (vData.terminal || vData.outcome === 'EXPIRED' || vData.outcome === 'DECLINED') {
+                                stopKhqrPoll();
+                                Swal.fire({
+                                    title: vData.outcome === 'DECLINED' ? 'ABA KHQR Declined' : 'ABA KHQR Expired',
+                                    text: vData.message || 'This QR code is no longer active. You may switch to Cash or generate a fresh KHQR.',
+                                    icon: 'info',
+                                    confirmButtonColor: '#f59e0b',
+                                });
+                            } else if (vRes.status === 409) {
+                                stopKhqrPoll();
+                                Swal.fire({
+                                    title: 'Payment Not Eligible',
+                                    text: vData.error || 'This order can no longer be settled with KHQR.',
+                                    icon: 'warning',
+                                    confirmButtonColor: '#f59e0b',
+                                });
                             } else if (vData.uncertain) {
                                 const st = document.getElementById('cashier-khqr-status');
                                 if (st) st.textContent = 'Verification delayed — retrying same reference automatically...';

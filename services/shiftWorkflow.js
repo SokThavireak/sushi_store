@@ -86,6 +86,7 @@ export function calculateShiftTotals({
   khqrPayments = [],
   khqrRefunds = [],
   pendingKhqr = [],
+  excessPayouts = [],
 }) {
   const primaryCurrency = String(shift.currency || DEFAULT_CURRENCY).toUpperCase();
   const buckets = new Map();
@@ -103,6 +104,9 @@ export function calculateShiftTotals({
         khqrSalesCents: 0,
         khqrRefundsCents: 0,
         pendingKhqrCents: 0,
+        excessPayoutsTotalCents: 0,
+        excessPayoutsCashCents: 0,
+        excessPayoutsNonCashCents: 0,
         entries: {
           cashSales: [],
           cashRefunds: [],
@@ -111,6 +115,7 @@ export function calculateShiftTotals({
           khqrSales: [],
           khqrRefunds: [],
           pendingKhqr: [],
+          excessPayouts: [],
         },
       });
     }
@@ -230,6 +235,42 @@ export function calculateShiftTotals({
     });
   }
 
+  // Separately traceable excess-payment return payouts (never counted as sales refunds;
+  // when paid in CASH from this drawer/shift, they reduce expected drawer cash accurately)
+  const seenExcessPayoutIds = new Set();
+  for (const ep of excessPayouts) {
+    const key = ep.id != null ? `id:${ep.id}` : `ref:${ep.order_id}:${ep.confirmation_reference}`;
+    if (seenExcessPayoutIds.has(key)) continue;
+    seenExcessPayoutIds.add(key);
+
+    const b = getBucket(ep.currency);
+    const cents = toCents(ep.amount ?? 0);
+    if (!Number.isFinite(cents)) continue;
+    const method = String(ep.refund_method || "").toUpperCase();
+    const affectsThisDrawer =
+      method === "CASH" &&
+      (ep.shift_id === shift.id || !ep.cash_drawer_id || ep.cash_drawer_id === shift.drawer_id);
+
+    b.excessPayoutsTotalCents += cents;
+    if (affectsThisDrawer) {
+      b.excessPayoutsCashCents += cents;
+    } else {
+      b.excessPayoutsNonCashCents += cents;
+    }
+    b.entries.excessPayouts.push({
+      payoutId: ep.id || null,
+      refundCaseId: ep.refund_case_id || null,
+      orderId: ep.order_id,
+      amount: formatCents(cents),
+      currency: b.currency,
+      refundMethod: method,
+      payoutType: ep.payout_type || "EXCESS_PAYMENT_RETURN",
+      confirmationReference: ep.confirmation_reference || null,
+      drawerId: ep.cash_drawer_id || null,
+      completedAt: ep.completed_at || null,
+    });
+  }
+
   const byCurrency = {};
   for (const [code, b] of buckets.entries()) {
     const expectedCashCents =
@@ -237,6 +278,7 @@ export function calculateShiftTotals({
       b.cashSalesCents +
       b.cashInCents -
       b.cashRefundsCents -
+      b.excessPayoutsCashCents -
       b.cashOutCents;
 
     byCurrency[code] = {
@@ -252,6 +294,12 @@ export function calculateShiftTotals({
         refunds: formatCents(b.khqrRefundsCents),
         pendingCount: b.entries.pendingKhqr.length,
         pendingAmount: formatCents(b.pendingKhqrCents),
+      },
+      excessPayouts: {
+        total: formatCents(b.excessPayoutsTotalCents),
+        cash: formatCents(b.excessPayoutsCashCents),
+        nonCash: formatCents(b.excessPayoutsNonCashCents),
+        count: b.entries.excessPayouts.length,
       },
       entries: b.entries,
     };
@@ -269,80 +317,100 @@ async function loadShiftEvents(client, shift, endTime) {
   const branch = shift.branch_name;
   const drawerId = shift.drawer_id;
 
-  const [cashSalesRes, cashRefundsRes, movementsRes, khqrSalesRes, khqrRefundsRes, pendingKhqrRes] =
-    await Promise.all([
-      client
-        .query(
-          `SELECT * FROM customer_receipts
-           WHERE branch = $1
-             AND payment_method = 'Cash'
-             AND (shift_id = $2 OR (shift_id IS NULL AND (cash_drawer_id IS NULL OR cash_drawer_id = $3)))
-             AND paid_at >= $4 AND paid_at <= $5
-           ORDER BY paid_at ASC, id ASC`,
-          [branch, shift.id, drawerId, startTime, endTime]
-        )
-        .catch(() => ({ rows: [] })),
-      client
-        .query(
-          `SELECT * FROM refund_payouts
-           WHERE branch = $1
-             AND refund_method = 'CASH'
-             AND (shift_id = $2 OR cash_drawer_id = $3)
-             AND completed_at >= $4 AND completed_at <= $5
-           ORDER BY completed_at ASC, id ASC`,
-          [branch, shift.id, drawerId, startTime, endTime]
-        )
-        .catch(() => ({ rows: [] })),
-      client
-        .query(
-          `SELECT * FROM shift_cash_movements
-           WHERE shift_id = $1
-             AND recorded_at <= $2
-           ORDER BY recorded_at ASC, id ASC`,
-          [shift.id, endTime]
-        )
-        .catch(() => ({ rows: [] })),
-      client
-        .query(
-          `SELECT pt.*, o.pickup_location
-           FROM payment_transactions pt
-           INNER JOIN orders o ON o.id = pt.order_id
-           WHERE o.pickup_location = $1
-             AND pt.status = 'APPROVED'
-             AND COALESCE(o.payment_method, '') <> 'Cash'
-             AND o.status NOT IN ('Cancelled', 'Refunded')
-             AND NOT EXISTS (
-               SELECT 1 FROM customer_receipts cr
-               WHERE cr.order_id = o.id AND cr.payment_method = 'Cash'
-             )
-             AND pt.verified_at >= $2 AND pt.verified_at <= $3
-           ORDER BY pt.verified_at ASC, pt.id ASC`,
-          [branch, startTime, endTime]
-        )
-        .catch(() => ({ rows: [] })),
-      client
-        .query(
-          `SELECT * FROM refund_payouts
-           WHERE branch = $1
-             AND refund_method <> 'CASH'
-             AND completed_at >= $2 AND completed_at <= $3
-           ORDER BY completed_at ASC, id ASC`,
-          [branch, startTime, endTime]
-        )
-        .catch(() => ({ rows: [] })),
-      client
-        .query(
-          `SELECT pt.*, o.pickup_location
-           FROM payment_transactions pt
-           INNER JOIN orders o ON o.id = pt.order_id
-           WHERE o.pickup_location = $1
-             AND pt.status = 'PENDING'
-             AND pt.created_at >= $2 AND pt.created_at <= $3
-           ORDER BY pt.created_at ASC, pt.id ASC`,
-          [branch, startTime, endTime]
-        )
-        .catch(() => ({ rows: [] })),
-    ]);
+  const [
+    cashSalesRes,
+    cashRefundsRes,
+    movementsRes,
+    khqrSalesRes,
+    khqrRefundsRes,
+    pendingKhqrRes,
+    excessPayoutsRes,
+  ] = await Promise.all([
+    client
+      .query(
+        `SELECT * FROM customer_receipts
+         WHERE branch = $1
+           AND payment_method = 'Cash'
+           AND (shift_id = $2 OR (shift_id IS NULL AND (cash_drawer_id IS NULL OR cash_drawer_id = $3)))
+           AND paid_at >= $4 AND paid_at <= $5
+         ORDER BY paid_at ASC, id ASC`,
+        [branch, shift.id, drawerId, startTime, endTime]
+      )
+      .catch(() => ({ rows: [] })),
+    client
+      .query(
+        `SELECT * FROM refund_payouts
+         WHERE branch = $1
+           AND refund_method = 'CASH'
+           AND COALESCE(payout_type, 'SALES_REFUND') = 'SALES_REFUND'
+           AND (shift_id = $2 OR cash_drawer_id = $3)
+           AND completed_at >= $4 AND completed_at <= $5
+         ORDER BY completed_at ASC, id ASC`,
+        [branch, shift.id, drawerId, startTime, endTime]
+      )
+      .catch(() => ({ rows: [] })),
+    client
+      .query(
+        `SELECT * FROM shift_cash_movements
+         WHERE shift_id = $1
+           AND recorded_at <= $2
+         ORDER BY recorded_at ASC, id ASC`,
+        [shift.id, endTime]
+      )
+      .catch(() => ({ rows: [] })),
+    client
+      .query(
+        `SELECT pt.*, o.pickup_location
+         FROM payment_transactions pt
+         INNER JOIN orders o ON o.id = pt.order_id
+         WHERE o.pickup_location = $1
+           AND pt.status = 'APPROVED'
+           AND COALESCE(pt.classification, 'ORDER_PAYMENT') <> 'EXCESS_PAYMENT'
+           AND NOT EXISTS (
+             SELECT 1 FROM refund_cases rc
+             WHERE rc.order_id = o.id
+               AND rc.case_type = 'EXCESS_PAYMENT'
+               AND rc.original_tran_id = pt.tran_id
+           )
+           AND pt.verified_at >= $2 AND pt.verified_at <= $3
+         ORDER BY pt.verified_at ASC, pt.id ASC`,
+        [branch, startTime, endTime]
+      )
+      .catch(() => ({ rows: [] })),
+    client
+      .query(
+        `SELECT * FROM refund_payouts
+         WHERE branch = $1
+           AND refund_method <> 'CASH'
+           AND COALESCE(payout_type, 'SALES_REFUND') = 'SALES_REFUND'
+           AND completed_at >= $2 AND completed_at <= $3
+         ORDER BY completed_at ASC, id ASC`,
+        [branch, startTime, endTime]
+      )
+      .catch(() => ({ rows: [] })),
+    client
+      .query(
+        `SELECT pt.*, o.pickup_location
+         FROM payment_transactions pt
+         INNER JOIN orders o ON o.id = pt.order_id
+         WHERE o.pickup_location = $1
+           AND pt.status = 'PENDING'
+           AND pt.created_at >= $2 AND pt.created_at <= $3
+         ORDER BY pt.created_at ASC, pt.id ASC`,
+        [branch, startTime, endTime]
+      )
+      .catch(() => ({ rows: [] })),
+    client
+      .query(
+        `SELECT * FROM refund_payouts
+         WHERE branch = $1
+           AND payout_type = 'EXCESS_PAYMENT_RETURN'
+           AND completed_at >= $2 AND completed_at <= $3
+         ORDER BY completed_at ASC, id ASC`,
+        [branch, startTime, endTime]
+      )
+      .catch(() => ({ rows: [] })),
+  ]);
 
   return {
     cashSales: cashSalesRes.rows,
@@ -351,6 +419,7 @@ async function loadShiftEvents(client, shift, endTime) {
     khqrPayments: khqrSalesRes.rows,
     khqrRefunds: khqrRefundsRes.rows,
     pendingKhqr: pendingKhqrRes.rows,
+    excessPayouts: excessPayoutsRes.rows,
   };
 }
 
@@ -813,9 +882,14 @@ export async function getShiftClosingReport({ pool, shiftId, actor }) {
   const [lateKhqrRes, lateRefundsRes] = await Promise.all([
     pool
       .query(
-        `SELECT pt.*, o.pickup_location, o.created_at AS order_created_at
+        `SELECT pt.*, o.pickup_location, o.created_at AS order_created_at,
+                rc.id AS liability_case_id, rc.case_type AS liability_case_type,
+                rc.status AS liability_status, rc.amount_owed AS liability_amount_owed
          FROM payment_transactions pt
          INNER JOIN orders o ON o.id = pt.order_id
+         LEFT JOIN refund_cases rc
+           ON rc.id = pt.refund_case_id
+           OR (rc.order_id = o.id AND rc.original_tran_id = pt.tran_id AND rc.case_type = 'EXCESS_PAYMENT')
          WHERE o.pickup_location = $1
            AND pt.status = 'APPROVED'
            AND pt.created_at >= $2 AND pt.created_at <= $3
@@ -844,15 +918,29 @@ export async function getShiftClosingReport({ pool, shiftId, actor }) {
     status: "CLOSED",
     closingSnapshot: frozenSnapshot,
     postCloseReconciliation: {
-      lateKhqrApprovals: lateKhqrRes.rows.map((tx) => ({
-        orderId: tx.order_id,
-        tranId: tx.tran_id,
-        apv: tx.apv || null,
-        amount: Number(tx.amount).toFixed(2),
-        currency: tx.currency || DEFAULT_CURRENCY,
-        verifiedAt: tx.verified_at,
-        note: "Approved after shift closed — preserved in reconciliation without modifying closed shift snapshot.",
-      })),
+      lateKhqrApprovals: lateKhqrRes.rows.map((tx) => {
+        const isExcess =
+          String(tx.classification || "").toUpperCase() === "EXCESS_PAYMENT" ||
+          String(tx.liability_case_type || "").toUpperCase() === "EXCESS_PAYMENT";
+        const liabilityCaseId = tx.liability_case_id ?? tx.refund_case_id ?? null;
+        const liabilityReference = liabilityCaseId ? `REFUND-CASE-${liabilityCaseId}` : null;
+        return {
+          orderId: tx.order_id,
+          tranId: tx.tran_id,
+          apv: tx.apv || null,
+          amount: Number(tx.amount).toFixed(2),
+          currency: tx.currency || DEFAULT_CURRENCY,
+          verifiedAt: tx.verified_at,
+          classification: isExcess ? "EXCESS_PAYMENT" : "ORDER_PAYMENT",
+          isExcessPayment: isExcess,
+          liabilityCaseId,
+          liabilityReference,
+          liabilityStatus: tx.liability_status || null,
+          note: isExcess
+            ? `Excess KHQR approval after shift closed (${liabilityReference || "liability pending"}) — excluded from shift sales and preserved in reconciliation without modifying closed shift snapshot.`
+            : "Approved after shift closed — preserved in reconciliation without modifying closed shift snapshot.",
+        };
+      }),
       lateRefunds: lateRefundsRes.rows.map((rp) => ({
         payoutId: rp.id,
         orderId: rp.order_id,

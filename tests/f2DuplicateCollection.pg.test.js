@@ -11,8 +11,18 @@ import {
   settleDineInCashOrder,
   verifyDineInKhqrPayment,
 } from "../services/dineInWorkflow.js";
-import { fetchBranchRefundQueue } from "../services/refundWorkflow.js";
-import { getShiftClosingReport, openCashierShift } from "../services/shiftWorkflow.js";
+import {
+  approveRefundCase,
+  cancelOrderWithTracking,
+  completeRefundCase,
+  fetchBranchRefundQueue,
+} from "../services/refundWorkflow.js";
+import {
+  closeCashierShift,
+  getShiftClosingReport,
+  openCashierShift,
+} from "../services/shiftWorkflow.js";
+import { handleAbaCallback } from "../controllers/paymentController.js";
 
 const REPO_ROOT = process.cwd();
 const PG_BIN_CANDIDATES = [
@@ -765,3 +775,444 @@ test("F2 Case 5b (Disposable PG 18): Overlapping callback + polling on normal KH
   assert.equal(shiftReport.liveTotals.primary.cashSales, "0.00");
   assert.equal(shiftReport.liveTotals.primary.khqr.verifiedSales, "11.00");
 });
+
+test("F2 R1 (Disposable PG 18): Abandoned QR stays blocked on timeout/local expiry, then recovers cleanly after provider-confirmed EXPIRED or DECLINED", async (t) => {
+  const pg = await createDisposablePgCluster();
+  t.after(async () => pg.cleanup());
+
+  const cashier = { id: 50, role: "cashier", email: "cashier.central@opulent.com", assigned_location_id: 1 };
+
+  // Table A: test local expiry + timeout -> must stay blocked; then provider EXPIRED -> switch to Cash
+  const orderA = await seedDineInTableOrder(pg.poolA, { tableNumber: "T-R1-EXP", total: 11.0 });
+  const initA = await initiateDineInKhqrPayment({
+    pool: pg.poolA,
+    orderId: orderA.id,
+    actor: cashier,
+    env: TEST_ABA_ENV,
+    abaClient: makeApprovedAbaClient(),
+  });
+  assert.equal(initA.ok, true);
+  const tranIdA = initA.payload.payment.tranId;
+
+  // Simulate local expiry timestamp passing WITHOUT provider confirmation
+  await pg.poolA.query(
+    "UPDATE payment_transactions SET expires_at = NOW() - INTERVAL '10 minutes' WHERE tran_id = $1",
+    [tranIdA]
+  );
+
+  // Local expiry alone MUST keep original reference recoverable and block Cash
+  const recoverA = await initiateDineInKhqrPayment({
+    pool: pg.poolA,
+    orderId: orderA.id,
+    actor: cashier,
+    env: TEST_ABA_ENV,
+    abaClient: makeApprovedAbaClient(),
+  });
+  assert.equal(recoverA.ok, true);
+  assert.equal(recoverA.payload.reused, true);
+  assert.equal(recoverA.payload.payment.tranId, tranIdA);
+
+  const cashBlockedLocalExpiry = await settleDineInCashOrder({
+    pool: pg.poolB,
+    orderId: orderA.id,
+    actor: cashier,
+    confirmCashReceived: true,
+  });
+  assert.equal(cashBlockedLocalExpiry.ok, false);
+  assert.equal(cashBlockedLocalExpiry.statusCode, 409);
+  assert.equal(cashBlockedLocalExpiry.code, "PENDING_KHQR_UNRESOLVED");
+
+  // Now provider confirms EXPIRED definitively
+  const expiredVerify = await verifyDineInKhqrPayment({
+    pool: pg.poolA,
+    orderId: orderA.id,
+    tranId: tranIdA,
+    actor: cashier,
+    env: TEST_ABA_ENV,
+    abaClient: {
+      checkAbaTransaction: async ({ tranId }) => ({
+        status: { code: "00", tran_id: tranId, message: "Success!" },
+        data: { tran_id: tranId, payment_status: "EXPIRED", payment_status_code: 7 },
+      }),
+    },
+  });
+  assert.equal(expiredVerify.statusCode, 200);
+  assert.equal(expiredVerify.payload.outcome, "EXPIRED");
+
+  const txACheck = await pg.verifyPool.query(
+    "SELECT status FROM payment_transactions WHERE tran_id = $1",
+    [tranIdA]
+  );
+  assert.equal(txACheck.rows[0].status, "EXPIRED", "Provider-confirmed EXPIRED MUST be persisted on payment_transactions");
+
+  // Eligible table can now switch to Cash cleanly
+  const cashAfterExpired = await settleDineInCashOrder({
+    pool: pg.poolB,
+    orderId: orderA.id,
+    actor: cashier,
+    confirmCashReceived: true,
+  });
+  assert.equal(cashAfterExpired.ok, true, "Table MUST be allowed to switch to Cash after provider-confirmed EXPIRED");
+  assert.equal(cashAfterExpired.payload.paymentStatus, "PAID");
+
+  // Table B: provider confirms DECLINED -> stop offering old QR and allow fresh KHQR attempt
+  const orderB = await seedDineInTableOrder(pg.poolA, { tableNumber: "T-R1-DEC", total: 11.0 });
+  const initB1 = await initiateDineInKhqrPayment({
+    pool: pg.poolA,
+    orderId: orderB.id,
+    actor: cashier,
+    env: TEST_ABA_ENV,
+    abaClient: makeApprovedAbaClient(),
+  });
+  const tranIdB1 = initB1.payload.payment.tranId;
+
+  const declinedVerify = await verifyDineInKhqrPayment({
+    pool: pg.poolA,
+    orderId: orderB.id,
+    tranId: tranIdB1,
+    actor: cashier,
+    env: TEST_ABA_ENV,
+    abaClient: {
+      checkAbaTransaction: async ({ tranId }) => ({
+        status: { code: "00", tran_id: tranId, message: "Success!" },
+        data: { tran_id: tranId, payment_status: "DECLINED", payment_status_code: 3 },
+      }),
+    },
+  });
+  assert.equal(declinedVerify.statusCode, 200);
+  assert.equal(declinedVerify.payload.outcome, "DECLINED");
+
+  const txB1Check = await pg.verifyPool.query(
+    "SELECT status FROM payment_transactions WHERE tran_id = $1",
+    [tranIdB1]
+  );
+  assert.equal(txB1Check.rows[0].status, "DECLINED", "Provider-confirmed DECLINED MUST be persisted");
+
+  const initB2 = await initiateDineInKhqrPayment({
+    pool: pg.poolA,
+    orderId: orderB.id,
+    actor: cashier,
+    env: TEST_ABA_ENV,
+    abaClient: makeApprovedAbaClient(),
+  });
+  assert.equal(initB2.ok, true);
+  assert.equal(initB2.payload.reused, false, "MUST NOT re-offer declined QR; MUST start a fresh attempt");
+  assert.notEqual(initB2.payload.payment.tranId, tranIdB1);
+});
+
+test("F2 R2 (Disposable PG 18): Genuine $12 verified KHQR sale remains $12 collected after cancellation with no payout (open shift + closing snapshot), while excess KHQR is excluded", async (t) => {
+  const pg = await createDisposablePgCluster();
+  t.after(async () => pg.cleanup());
+
+  const cashier = { id: 50, role: "cashier", email: "cashier.central@opulent.com", assigned_location_id: 1 };
+  const manager = { id: 51, role: "store_manager", email: "manager.central@opulent.com", assigned_location_id: 1 };
+
+  const shiftRes = await openCashierShift({
+    pool: pg.poolA,
+    actor: cashier,
+    branchName: "Murakami Central",
+    openingFloat: 50,
+  });
+  const shiftId = shiftRes.shift.id;
+
+  // Order 1: $12.00 verified KHQR sale, later Cancelled with NO payout
+  const khqrOrder = await seedDineInTableOrder(pg.poolA, { tableNumber: "T-R2-12", total: 12.0 });
+  const aba12 = makeApprovedAbaClient({ amount: 12.0, apv: "APV_R2_12" });
+  const init12 = await initiateDineInKhqrPayment({
+    pool: pg.poolA,
+    orderId: khqrOrder.id,
+    actor: cashier,
+    env: TEST_ABA_ENV,
+    abaClient: aba12,
+  });
+  const verify12 = await verifyDineInKhqrPayment({
+    pool: pg.poolA,
+    orderId: khqrOrder.id,
+    tranId: init12.payload.payment.tranId,
+    actor: cashier,
+    env: TEST_ABA_ENV,
+    abaClient: aba12,
+  });
+  assert.equal(verify12.statusCode, 200);
+  assert.equal(verify12.payload.paid, true);
+
+  const cancelRes = await cancelOrderWithTracking({
+    pool: pg.poolA,
+    orderId: khqrOrder.id,
+    actor: manager,
+    reason: "Customer cancelled after paying KHQR; payout pending",
+  });
+  assert.equal(cancelRes.ok, true);
+
+  // Order 2: $11.00 Cash sale + late $11.00 excess KHQR (excluded from KHQR sales)
+  const cashOrder = await seedDineInTableOrder(pg.poolA, { tableNumber: "T-R2-11", total: 11.0 });
+  await settleDineInCashOrder({
+    pool: pg.poolA,
+    orderId: cashOrder.id,
+    actor: cashier,
+    confirmCashReceived: true,
+  });
+  const lateTranId = `SS${cashOrder.id}R2EXCESS01`;
+  await pg.poolA.query(
+    `INSERT INTO payment_transactions (order_id, provider, payment_option, tran_id, merchant_id, amount, currency, status)
+     VALUES ($1, 'ABA_PAYWAY', 'abapay_khqr', $2, $3, 11.00, 'USD', 'PENDING')`,
+    [cashOrder.id, lateTranId, TEST_ABA_ENV.ABA_MERCHANT_ID]
+  );
+  const lateVerify = await verifyDineInKhqrPayment({
+    pool: pg.poolA,
+    orderId: cashOrder.id,
+    tranId: lateTranId,
+    actor: { id: "aba-callback", role: "system" },
+    env: TEST_ABA_ENV,
+    abaClient: makeApprovedAbaClient({ amount: 11.0, apv: "APV_R2_EXCESS" }),
+  });
+  assert.equal(lateVerify.statusCode, 409);
+
+  // Verify OPEN shift totals via independent connection
+  const openReport = await getShiftClosingReport({ pool: pg.verifyPool, shiftId, actor: cashier });
+  assert.equal(openReport.liveTotals.primary.cashSales, "11.00");
+  assert.equal(
+    openReport.liveTotals.primary.khqr.verifiedSales,
+    "12.00",
+    "Open shift MUST preserve $12 genuine KHQR collection after cancellation (no payout) and exclude $11 excess KHQR"
+  );
+
+  // Close shift and verify CLOSING SNAPSHOT agrees
+  const closeRes = await closeCashierShift({
+    pool: pg.poolA,
+    shiftId,
+    actor: cashier,
+    countedCash: 61,
+  });
+  assert.equal(closeRes.ok, true);
+  assert.equal(closeRes.closingReport.cashSales, "11.00");
+  assert.equal(
+    closeRes.closingReport.khqr.verifiedSales,
+    "12.00",
+    "Closing snapshot MUST preserve $12 genuine KHQR collection after cancellation and exclude $11 excess KHQR"
+  );
+});
+
+test("F2 R3 (Disposable PG 18): Returning $11 excess payment preserves $11 Cash sale & receipt, $0 sales refunds, 1 traceable excess payout, $0 liability, and updates drawer when paid in Cash", async (t) => {
+  const pg = await createDisposablePgCluster();
+  t.after(async () => pg.cleanup());
+
+  const cashier = { id: 50, role: "cashier", email: "cashier.central@opulent.com", assigned_location_id: 1 };
+  const manager = { id: 51, role: "store_manager", email: "manager.central@opulent.com", assigned_location_id: 1 };
+
+  const shiftRes = await openCashierShift({
+    pool: pg.poolA,
+    actor: cashier,
+    branchName: "Murakami Central",
+    openingFloat: 50,
+  });
+  const shiftId = shiftRes.shift.id;
+  const drawerId = shiftRes.shift.drawer_id;
+
+  const order = await seedDineInTableOrder(pg.poolA, { tableNumber: "T-R3-11", total: 11.0 });
+  const cashRes = await settleDineInCashOrder({
+    pool: pg.poolA,
+    orderId: order.id,
+    actor: cashier,
+    confirmCashReceived: true,
+  });
+  assert.equal(cashRes.ok, true);
+
+  const lateTranId = `SS${order.id}R3EXCESS11`;
+  await pg.poolA.query(
+    `INSERT INTO payment_transactions (order_id, provider, payment_option, tran_id, merchant_id, amount, currency, status)
+     VALUES ($1, 'ABA_PAYWAY', 'abapay_khqr', $2, $3, 11.00, 'USD', 'PENDING')`,
+    [order.id, lateTranId, TEST_ABA_ENV.ABA_MERCHANT_ID]
+  );
+
+  const lateRes = await verifyDineInKhqrPayment({
+    pool: pg.poolA,
+    orderId: order.id,
+    tranId: lateTranId,
+    actor: { id: "aba-callback", role: "system" },
+    env: TEST_ABA_ENV,
+    abaClient: makeApprovedAbaClient({ amount: 11.0, apv: "APV_R3_11" }),
+  });
+  assert.equal(lateRes.statusCode, 409);
+  const caseId = lateRes.payload.excessPaymentLiability.id;
+
+  // Approve and return the $11 excess payment via CASH from the active drawer
+  const approveRes = await approveRefundCase({
+    pool: pg.poolA,
+    refundCaseId: caseId,
+    actor: manager,
+  });
+  assert.equal(approveRes.ok, true);
+
+  const completeRes = await completeRefundCase({
+    pool: pg.poolA,
+    refundCaseId: caseId,
+    actor: cashier,
+    refundMethod: "CASH",
+    confirmationReference: "CASH-EXCESS-RET-001",
+    cashDrawerId: drawerId,
+    evidenceNote: "Returned duplicate $11 KHQR in cash to guest at table",
+  });
+  assert.equal(completeRes.ok, true);
+
+  // Verify via independent connection:
+  // 1) Genuine $11 Cash sale & original Cash receipt preserved (order NOT marked Refunded!)
+  const ordCheck = await pg.verifyPool.query(
+    "SELECT status, payment_status, payment_method FROM orders WHERE id = $1",
+    [order.id]
+  );
+  const receipts = await pg.verifyPool.query(
+    "SELECT receipt_number, payment_method, total_amount FROM customer_receipts WHERE order_id = $1",
+    [order.id]
+  );
+  assert.equal(ordCheck.rows[0].status, "Preparing", "Returning excess payment MUST NOT mark genuine Cash sale as Refunded");
+  assert.equal(ordCheck.rows[0].payment_status, "PAID");
+  assert.equal(ordCheck.rows[0].payment_method, "Cash");
+  assert.equal(receipts.rows.length, 1);
+  assert.equal(receipts.rows[0].payment_method, "Cash");
+  assert.equal(Number(receipts.rows[0].total_amount).toFixed(2), "11.00");
+
+  // 2) $0 outstanding liability on refund_cases
+  const caseCheck = await pg.verifyPool.query(
+    "SELECT status, case_type, amount_owed, refunded_amount FROM refund_cases WHERE id = $1",
+    [caseId]
+  );
+  assert.equal(caseCheck.rows[0].status, "COMPLETED");
+  assert.equal(caseCheck.rows[0].case_type, "EXCESS_PAYMENT");
+  assert.equal(Number(caseCheck.rows[0].amount_owed).toFixed(2), "0.00");
+  assert.equal(Number(caseCheck.rows[0].refunded_amount).toFixed(2), "11.00");
+
+  // 3) Shift totals: $11 gross Cash sales, $0 sales refunds, 1 traceable $11 Cash excess payout, expectedCash = $50.00
+  const shiftReport = await getShiftClosingReport({ pool: pg.verifyPool, shiftId, actor: cashier });
+  assert.equal(shiftReport.liveTotals.primary.cashSales, "11.00");
+  assert.equal(shiftReport.liveTotals.primary.khqr.verifiedSales, "0.00");
+  assert.equal(shiftReport.liveTotals.primary.cashRefunds, "0.00", "Excess return MUST NOT count as sales refund");
+  assert.equal(shiftReport.liveTotals.primary.khqr.refunds, "0.00");
+  assert.equal(shiftReport.liveTotals.primary.excessPayouts.total, "11.00");
+  assert.equal(shiftReport.liveTotals.primary.excessPayouts.cash, "11.00");
+  assert.equal(shiftReport.liveTotals.primary.entries.excessPayouts.length, 1);
+  assert.equal(
+    shiftReport.liveTotals.primary.expectedCash,
+    "50.00",
+    "Cash excess payout MUST reduce expected drawer cash ($50 float + $11 cash sale - $11 cash excess return = $50.00)"
+  );
+});
+
+test("F2 R4-R7 (Disposable PG 18): Callback preserves duplicate outcome & case ID, actual tender named in already-settled messages, ineligible unpaid order keeps actual status, and post-close excess approval labeled with liability ref", async (t) => {
+  const pg = await createDisposablePgCluster();
+  t.after(async () => pg.cleanup());
+
+  const cashier = { id: 50, role: "cashier", email: "cashier.central@opulent.com", assigned_location_id: 1 };
+
+  // R5: Ineligible unpaid cancelled table returns actual status (Cancelled / UNPAID)
+  const cancelledOrder = await seedDineInTableOrder(pg.poolA, {
+    status: "Cancelled",
+    paymentStatus: "UNPAID",
+    paymentMethod: "Unpaid",
+    tableNumber: "T-R5-UNPAID",
+  });
+  const cancelledCash = await settleDineInCashOrder({
+    pool: pg.poolA,
+    orderId: cancelledOrder.id,
+    actor: cashier,
+    confirmCashReceived: true,
+  });
+  assert.equal(cancelledCash.statusCode, 409);
+  assert.equal(cancelledCash.orderStatus, "Cancelled");
+  assert.equal(cancelledCash.paymentStatus, "UNPAID");
+
+  // Open shift, settle an $11 table with Cash, seed a PENDING KHQR created during the shift, then CLOSE the shift
+  const shiftRes = await openCashierShift({
+    pool: pg.poolA,
+    actor: cashier,
+    branchName: "Murakami Central",
+    openingFloat: 50,
+  });
+  const shiftId = shiftRes.shift.id;
+
+  const order = await seedDineInTableOrder(pg.poolA, { tableNumber: "T-R6-R7", total: 11.0 });
+  await settleDineInCashOrder({
+    pool: pg.poolA,
+    orderId: order.id,
+    actor: cashier,
+    confirmCashReceived: true,
+  });
+  const lateTranId = `SS${order.id}R6POSTCLOSE`;
+  await pg.poolA.query(
+    `INSERT INTO payment_transactions (order_id, provider, payment_option, tran_id, merchant_id, amount, currency, status)
+     VALUES ($1, 'ABA_PAYWAY', 'abapay_khqr', $2, $3, 11.00, 'USD', 'PENDING')`,
+    [order.id, lateTranId, TEST_ABA_ENV.ABA_MERCHANT_ID]
+  );
+
+  // Close shift BEFORE late KHQR approval arrives
+  const closeRes = await closeCashierShift({
+    pool: pg.poolA,
+    shiftId,
+    actor: cashier,
+    countedCash: 61,
+  });
+  assert.equal(closeRes.ok, true);
+
+  // R7a: Invoke handleAbaCallback directly to confirm post-close duplicate KHQR
+  let callbackStatus = null;
+  let callbackBody = null;
+  const mockReq = {
+    pool: pg.poolA,
+    body: { tran_id: lateTranId },
+    query: {},
+    ip: "127.0.0.1",
+    abaClient: makeApprovedAbaClient({ amount: 11.0, apv: "APV_R6_POSTCLOSE" }),
+  };
+  const mockRes = {
+    status(code) {
+      callbackStatus = code;
+      return this;
+    },
+    json(payload) {
+      callbackBody = payload;
+      return this;
+    },
+  };
+  await handleAbaCallback(mockReq, mockRes);
+
+  assert.equal(callbackStatus, 200);
+  assert.equal(callbackBody.received, true);
+  assert.equal(callbackBody.outcome, "DUPLICATE_PAYMENT", "Callback MUST preserve duplicate outcome");
+  assert.equal(callbackBody.duplicatePaymentDetected, true);
+  assert.equal(callbackBody.needsReconciliation, true);
+  assert.ok(callbackBody.refundCaseId > 0, "Callback MUST preserve reconciliation case ID");
+
+  // R7b: Both Cash retry and KHQR retry MUST name actual settling tender ('Cash'), NOT 'ABA_KHQR'
+  const secondCash = await settleDineInCashOrder({
+    pool: pg.poolB,
+    orderId: order.id,
+    actor: cashier,
+    confirmCashReceived: true,
+  });
+  assert.equal(secondCash.statusCode, 409);
+  assert.equal(secondCash.paymentMethod, "Cash");
+  assert.match(secondCash.error, /Cash/i);
+  assert.doesNotMatch(secondCash.error, /ABA_KHQR/i);
+
+  const secondKhqr = await initiateDineInKhqrPayment({
+    pool: pg.poolB,
+    orderId: order.id,
+    actor: cashier,
+    env: TEST_ABA_ENV,
+    abaClient: makeApprovedAbaClient(),
+  });
+  assert.equal(secondKhqr.statusCode, 409);
+  assert.equal(secondKhqr.paymentMethod, "Cash");
+  assert.match(secondKhqr.error, /Cash/i);
+
+  // R6: Post-close reconciliation MUST label the excess approval with its liability reference
+  const postCloseReport = await getShiftClosingReport({ pool: pg.verifyPool, shiftId, actor: cashier });
+  assert.equal(postCloseReport.status, "CLOSED");
+  assert.equal(postCloseReport.postCloseReconciliation.lateKhqrApprovals.length, 1);
+  const lateEntry = postCloseReport.postCloseReconciliation.lateKhqrApprovals[0];
+  assert.equal(lateEntry.isExcessPayment, true);
+  assert.equal(lateEntry.classification, "EXCESS_PAYMENT");
+  assert.equal(lateEntry.liabilityCaseId, callbackBody.refundCaseId);
+  assert.equal(lateEntry.liabilityReference, `REFUND-CASE-${callbackBody.refundCaseId}`);
+});
+

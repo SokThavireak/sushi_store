@@ -228,9 +228,19 @@ export const handleAbaCallback = async (req, res) => {
     return res.status(200).json({
       received: true,
       verified: Boolean(result.payload?.paid),
-      outcome: result.payload?.outcome || "UNCERTAIN",
+      outcome:
+        result.payload?.outcome ||
+        (result.payload?.duplicatePaymentDetected ? "DUPLICATE_PAYMENT" : "UNCERTAIN"),
+      duplicatePaymentDetected: Boolean(result.payload?.duplicatePaymentDetected),
       newlyReleased: Boolean(result.payload?.newlyReleased),
-      needsReconciliation: Boolean(result.payload?.needsReconciliation),
+      needsReconciliation: Boolean(
+        result.payload?.needsReconciliation || result.payload?.duplicatePaymentDetected
+      ),
+      refundCaseId:
+        result.payload?.refundCaseId ??
+        result.payload?.excessPaymentLiability?.id ??
+        null,
+      excessPaymentLiability: result.payload?.excessPaymentLiability || null,
       paymentStatus: result.payload?.paymentStatus || null,
       orderStatus: result.payload?.orderStatus || null,
       releasedToKitchenAt: result.payload?.releasedToKitchenAt || null,

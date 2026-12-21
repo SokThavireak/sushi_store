@@ -33,6 +33,10 @@ export const processStaffCheckout = async (req, res) => {
         return res.status(result.statusCode).json({
           error: result.error,
           ...(result.code ? { code: result.code } : {}),
+          ...(result.paymentStatus ? { paymentStatus: result.paymentStatus } : {}),
+          ...(result.orderStatus ? { orderStatus: result.orderStatus } : {}),
+          ...(result.paymentMethod ? { paymentMethod: result.paymentMethod } : {}),
+          ...(result.pendingPayment ? { pendingPayment: result.pendingPayment } : {}),
           ...(result.receipt ? { receipt: result.receipt } : {}),
         });
       }
@@ -52,6 +56,10 @@ export const processStaffCheckout = async (req, res) => {
         return res.status(result.statusCode).json({
           error: result.error,
           ...(result.code ? { code: result.code } : {}),
+          ...(result.paymentStatus ? { paymentStatus: result.paymentStatus } : {}),
+          ...(result.orderStatus ? { orderStatus: result.orderStatus } : {}),
+          ...(result.paymentMethod ? { paymentMethod: result.paymentMethod } : {}),
+          ...(result.pendingPayment ? { pendingPayment: result.pendingPayment } : {}),
           ...(result.receipt ? { receipt: result.receipt } : {}),
         });
       }
