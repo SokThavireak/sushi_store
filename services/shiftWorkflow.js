@@ -763,6 +763,7 @@ export async function closeCashierShift({
         variance: formatCents(varianceCents),
         varianceExplanation: cleanExplanation || null,
         khqr: totals.primary.khqr,
+        excessPayouts: totals.primary.excessPayouts,
         byCurrency: totals.byCurrency,
       };
 

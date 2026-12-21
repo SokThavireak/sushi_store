@@ -68,6 +68,45 @@ async function ensureExcessPaymentRefundCase(
         `Excess payment liability: late verified ABA KHQR (${tx.tran_id}) after order #${order.id} was already settled via ${order.payment_method || "Cash"}`
     ).trim();
 
+  if (caseType === "EXCESS_PAYMENT" && tx?.tran_id) {
+    const insertRes = await client.query(
+      `INSERT INTO refund_cases (
+         order_id, branch, original_payment_method, original_tran_id, original_apv,
+         original_paid_amount, amount_owed, refunded_amount, currency, status, case_type,
+         source_payment_transaction_id, reason, responsible_user_id, responsible_role, responsible_email
+       )
+       VALUES ($1, $2, 'ABA_KHQR', $3, $4, $5, $5, 0, $6, 'REFUND_REQUIRED', 'EXCESS_PAYMENT', $7, $8, $9, $10, $11)
+       ON CONFLICT (order_id, original_tran_id) WHERE case_type = 'EXCESS_PAYMENT' AND original_tran_id IS NOT NULL
+       DO NOTHING
+       RETURNING *`,
+      [
+        order.id,
+        branch,
+        tx.tran_id,
+        apv || tx.apv || null,
+        amount.toFixed(2),
+        tx.currency || order.currency || DEFAULT_CURRENCY,
+        tx.id || null,
+        cleanReason,
+        actor && actor.id != null ? String(actor.id) : "system",
+        actor && actor.role ? String(actor.role) : "system",
+        actor && actor.email ? String(actor.email) : null,
+      ]
+    );
+
+    if (insertRes.rows.length > 0) {
+      return { row: insertRes.rows[0], created: true };
+    }
+
+    const existingRes = await client.query(
+      `SELECT * FROM refund_cases
+       WHERE order_id = $1 AND case_type = 'EXCESS_PAYMENT' AND original_tran_id = $2
+       LIMIT 1`,
+      [order.id, tx.tran_id]
+    );
+    return { row: existingRes.rows[0] || null, created: false };
+  }
+
   const insertRes = await client.query(
     `INSERT INTO refund_cases (
        order_id, branch, original_payment_method, original_tran_id, original_apv,
@@ -75,7 +114,8 @@ async function ensureExcessPaymentRefundCase(
        reason, responsible_user_id, responsible_role, responsible_email
      )
      VALUES ($1, $2, 'ABA_KHQR', $3, $4, $5, $5, 0, $6, 'REFUND_REQUIRED', $7, $8, $9, $10, $11)
-     ON CONFLICT (order_id) DO NOTHING
+     ON CONFLICT (order_id) WHERE case_type = 'SALES_REFUND'
+     DO NOTHING
      RETURNING *`,
     [
       order.id,
@@ -97,8 +137,8 @@ async function ensureExcessPaymentRefundCase(
   }
 
   const existingRes = await client.query(
-    "SELECT * FROM refund_cases WHERE order_id = $1 LIMIT 1",
-    [order.id]
+    "SELECT * FROM refund_cases WHERE order_id = $1 AND case_type = $2 LIMIT 1",
+    [order.id, caseType]
   );
   return { row: existingRes.rows[0] || null, created: false };
 }
@@ -897,14 +937,25 @@ export async function verifyDineInKhqrPayment({
   }
   const tx = txRes.rows[0];
 
-  // Idempotent short-circuit if already settled by this KHQR transaction (or already flagged as excess after Cash)
+  // Idempotent short-circuit if already settled by this KHQR transaction (or already flagged as excess)
   if (isOrderPaymentSettled(order) && tx.status === "APPROVED") {
     const rRes = await pool.query("SELECT * FROM customer_receipts WHERE order_id = $1 LIMIT 1", [order.id]);
-    const settledViaKhqr = String(order.payment_method || "").toUpperCase() === "ABA_KHQR";
-    if (!settledViaKhqr) {
+    const receiptRow = rRes.rows[0] || null;
+    const isExcessTx =
+      String(tx.classification || "").toUpperCase() === "EXCESS_PAYMENT" ||
+      String(order.payment_method || "").toUpperCase() !== "ABA_KHQR" ||
+      (receiptRow && receiptRow.tran_id && receiptRow.tran_id !== tx.tran_id);
+
+    if (isExcessTx) {
       let existingLiability = null;
       try {
-        const rcRes = await pool.query("SELECT * FROM refund_cases WHERE order_id = $1 LIMIT 1", [order.id]);
+        const rcRes = await pool.query(
+          `SELECT * FROM refund_cases
+           WHERE (source_payment_transaction_id = $1
+                  OR (order_id = $2 AND case_type = 'EXCESS_PAYMENT' AND original_tran_id = $3))
+           LIMIT 1`,
+          [tx.id, order.id, tx.tran_id]
+        );
         existingLiability = rcRes.rows[0] || null;
       } catch (rcErr) {
         if (!isLegacyMockMissingTableError(rcErr)) {
@@ -922,12 +973,12 @@ export async function verifyDineInKhqrPayment({
             duplicatePaymentDetected: true,
             needsReconciliation: true,
             refundCaseId: formattedLiability.id,
-            error: `Order #${order.id} was already settled via ${order.payment_method}. Second settlement prevented; excess KHQR liability recorded for refund reconciliation.`,
+            error: `Order #${order.id} was already settled via ${resolveSettlingTender(order, receiptRow, null)}. Second settlement prevented; excess KHQR liability recorded for refund reconciliation.`,
             orderId: order.id,
             paymentStatus: "PAID",
             orderStatus: order.status,
             payment: serializePaymentForClient(tx),
-            receipt: formatCustomerReceipt(rRes.rows[0] || null, { reprint: true }),
+            receipt: formatCustomerReceipt(receiptRow, { reprint: true }),
             excessPaymentLiability: formattedLiability,
           },
         };
@@ -944,7 +995,7 @@ export async function verifyDineInKhqrPayment({
           paymentStatus: "PAID",
           orderStatus: order.status,
           payment: serializePaymentForClient(tx),
-          receipt: formatCustomerReceipt(rRes.rows[0] || null, { reprint: true }),
+          receipt: formatCustomerReceipt(receiptRow, { reprint: true }),
         },
       };
     }
@@ -987,14 +1038,43 @@ export async function verifyDineInKhqrPayment({
     const lockedTx = (await client.query("SELECT * FROM payment_transactions WHERE id = $1 FOR UPDATE", [tx.id])).rows[0];
 
     if (evaluation.verified && evaluation.outcome === "APPROVED") {
-      const settledByNonKhqr =
-        isOrderPaymentSettled(lockedOrder) &&
-        String(lockedOrder.payment_method || "").toUpperCase() !== "ABA_KHQR";
+      const existingReceiptResForCheck = await client.query(
+        "SELECT * FROM customer_receipts WHERE order_id = $1 LIMIT 1",
+        [lockedOrder.id]
+      );
+      const existingReceiptRow = existingReceiptResForCheck.rows[0] || null;
 
-      // If Cash already settled before/while KHQR confirmed (including overlapping callback + poll!),
-      // preserve Cash sale & receipt, record provider evidence once, and open ONE excess-payment refund liability.
-      if (settledByNonKhqr) {
-        const txWasPending = lockedTx.status !== "APPROVED";
+      let otherApprovedOrderTx = null;
+      try {
+        const otherRes = await client.query(
+          `SELECT id, tran_id FROM payment_transactions
+           WHERE order_id = $1
+             AND id <> $2
+             AND status = 'APPROVED'
+             AND COALESCE(classification, 'ORDER_PAYMENT') = 'ORDER_PAYMENT'
+           LIMIT 1`,
+          [lockedOrder.id, lockedTx.id]
+        );
+        otherApprovedOrderTx = otherRes.rows[0] || null;
+      } catch (otherErr) {
+        if (!isLegacyMockMissingTableError(otherErr)) {
+          throw otherErr;
+        }
+      }
+
+      const isDuplicateOfAlreadySettledOrder =
+        isOrderPaymentSettled(lockedOrder) &&
+        (String(lockedOrder.payment_method || "").toUpperCase() !== "ABA_KHQR" ||
+          String(lockedTx.classification || "").toUpperCase() === "EXCESS_PAYMENT" ||
+          Boolean(otherApprovedOrderTx) ||
+          Boolean(existingReceiptRow && existingReceiptRow.tran_id && existingReceiptRow.tran_id !== lockedTx.tran_id));
+
+      // If order was already settled via Cash OR via another KHQR transaction (D-F2-2/D-F2-3/D-F2-4),
+      // preserve the original sale & receipt, record this provider approval as EXCESS_PAYMENT,
+      // and open strictly ONE per-transaction excess-payment refund liability.
+      if (isDuplicateOfAlreadySettledOrder) {
+        const txWasNotApproved = lockedTx.status !== "APPROVED";
+        const settlingTender = resolveSettlingTender(lockedOrder, existingReceiptRow, otherApprovedOrderTx);
         let liabilityOutcome = { row: null, created: false };
         try {
           liabilityOutcome = await ensureExcessPaymentRefundCase(client, {
@@ -1003,6 +1083,7 @@ export async function verifyDineInKhqrPayment({
             apv: evaluation.apv,
             actor,
             caseType: "EXCESS_PAYMENT",
+            reason: `Excess payment liability: late verified ABA KHQR (${lockedTx.tran_id}) after order #${lockedOrder.id} was already settled via ${settlingTender}`,
           });
         } catch (rcErr) {
           if (!isLegacyMockMissingTableError(rcErr)) {
@@ -1011,7 +1092,11 @@ export async function verifyDineInKhqrPayment({
         }
 
         let updatedTx = lockedTx;
-        if (txWasPending || lockedTx.classification !== "EXCESS_PAYMENT" || (liabilityOutcome.row && !lockedTx.refund_case_id)) {
+        if (
+          txWasNotApproved ||
+          lockedTx.classification !== "EXCESS_PAYMENT" ||
+          (liabilityOutcome.row && lockedTx.refund_case_id !== liabilityOutcome.row.id)
+        ) {
           const txUpdRes = await client.query(
             `UPDATE payment_transactions
              SET status = 'APPROVED',
@@ -1035,14 +1120,10 @@ export async function verifyDineInKhqrPayment({
           updatedTx = txUpdRes.rows[0] || lockedTx;
         }
 
-        const existingReceiptRes = await client.query(
-          "SELECT * FROM customer_receipts WHERE order_id = $1 LIMIT 1",
-          [lockedOrder.id]
-        );
         await commitOrThrow(client, "verifyDineInKhqrPayment:excess");
         inTransaction = false;
 
-        if (txWasPending || liabilityOutcome.created) {
+        if (txWasNotApproved || liabilityOutcome.created) {
           await auditLogger(pool, {
             userId: actor ? actor.id : null,
             role: actor ? actor.role : "system",
@@ -1050,7 +1131,7 @@ export async function verifyDineInKhqrPayment({
             targetType: "ORDER",
             targetId: lockedOrder.id,
             details: {
-              existingPaymentMethod: lockedOrder.payment_method,
+              existingPaymentMethod: settlingTender,
               lateKhqrTranId: updatedTx.tran_id,
               apv: evaluation.apv,
               amount: Number(updatedTx.amount).toFixed(2),
@@ -1070,12 +1151,12 @@ export async function verifyDineInKhqrPayment({
             duplicatePaymentDetected: true,
             needsReconciliation: true,
             refundCaseId: formattedLiability ? formattedLiability.id : null,
-            error: `Order #${lockedOrder.id} was already settled via ${lockedOrder.payment_method}. Second settlement prevented; excess KHQR liability recorded for refund reconciliation.`,
+            error: `Order #${lockedOrder.id} was already settled via ${settlingTender}. Second settlement prevented; excess KHQR liability recorded for refund reconciliation.`,
             orderId: lockedOrder.id,
             paymentStatus: "PAID",
             orderStatus: lockedOrder.status,
             payment: serializePaymentForClient(updatedTx),
-            receipt: formatCustomerReceipt(existingReceiptRes.rows[0] || null, { reprint: true }),
+            receipt: formatCustomerReceipt(existingReceiptRow, { reprint: true }),
             excessPaymentLiability: formattedLiability,
           },
         };

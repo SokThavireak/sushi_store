@@ -173,11 +173,11 @@ export async function ensureRefundCaseForPaidCancelledOrder(
   const insertRes = await client.query(
     `INSERT INTO refund_cases (
        order_id, branch, original_payment_method, original_tran_id, original_apv,
-       original_paid_amount, amount_owed, refunded_amount, currency, status,
+       original_paid_amount, amount_owed, refunded_amount, currency, status, case_type,
        reason, responsible_user_id, responsible_role, responsible_email
      )
-     VALUES ($1, $2, $3, $4, $5, $6, $6, 0, $7, 'REFUND_REQUIRED', $8, $9, $10, $11)
-     ON CONFLICT (order_id) DO NOTHING
+     VALUES ($1, $2, $3, $4, $5, $6, $6, 0, $7, 'REFUND_REQUIRED', 'SALES_REFUND', $8, $9, $10, $11)
+     ON CONFLICT (order_id) WHERE case_type = 'SALES_REFUND' DO NOTHING
      RETURNING *`,
     [
       order.id,
@@ -199,7 +199,7 @@ export async function ensureRefundCaseForPaidCancelledOrder(
   }
 
   const existingRes = await client.query(
-    "SELECT * FROM refund_cases WHERE order_id = $1 LIMIT 1",
+    "SELECT * FROM refund_cases WHERE order_id = $1 AND case_type = 'SALES_REFUND' LIMIT 1",
     [order.id]
   );
   return { row: existingRes.rows[0] || null, created: false };
@@ -699,8 +699,8 @@ export async function completeRefundCase({
       }
 
       const sumRes = await client.query(
-        "SELECT COALESCE(SUM(amount), 0) AS total_refunded FROM refund_payouts WHERE order_id = $1",
-        [lockedOrder.id]
+        "SELECT COALESCE(SUM(amount), 0) AS total_refunded FROM refund_payouts WHERE refund_case_id = $1",
+        [refundCase.id]
       );
       const alreadyRefundedCents = toCents(sumRes.rows[0]?.total_refunded || 0);
       const paidCents = toCents(refundCase.original_paid_amount);

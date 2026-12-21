@@ -198,6 +198,12 @@ function createRefundMockPool() {
       const p = state.refundPayouts.find((x) => x.idempotency_key === params[0]);
       return { rows: p ? [p] : [] };
     }
+    if (sql.startsWith("SELECT COALESCE(SUM(amount), 0) AS total_refunded FROM refund_payouts WHERE refund_case_id = $1")) {
+      const total = state.refundPayouts
+        .filter((x) => Number(x.refund_case_id) === Number(params[0]))
+        .reduce((sum, x) => sum + Number(x.amount), 0);
+      return { rows: [{ total_refunded: total.toFixed(2) }] };
+    }
     if (sql.startsWith("SELECT COALESCE(SUM(amount), 0) AS total_refunded FROM refund_payouts WHERE order_id = $1")) {
       const total = state.refundPayouts
         .filter((x) => Number(x.order_id) === Number(params[0]))
