@@ -135,11 +135,19 @@ export async function ensureRefundCaseForPaidCancelledOrder(
     return { row: null, created: false };
   }
 
+  const isCashOrder =
+    String(order.payment_method || "").trim().toLowerCase() === "cash" &&
+    String(order.order_channel || "").trim().toLowerCase() !== "online";
+
   let approvedTx = tx;
-  if (!approvedTx) {
+  if (!approvedTx && !isCashOrder) {
     try {
       const txRes = await client.query(
-        "SELECT * FROM payment_transactions WHERE order_id = $1 AND status = 'APPROVED' ORDER BY id DESC LIMIT 1",
+        `SELECT * FROM payment_transactions
+         WHERE order_id = $1
+           AND status = 'APPROVED'
+           AND COALESCE(classification, 'ORDER_PAYMENT') <> 'EXCESS_PAYMENT'
+         ORDER BY id DESC LIMIT 1`,
         [order.id]
       );
       approvedTx = txRes.rows[0] || null;
@@ -152,8 +160,9 @@ export async function ensureRefundCaseForPaidCancelledOrder(
     String(reason || order.cancellation_reason || "Paid order cancelled").trim() ||
     "Paid order cancelled";
   const branch = order.pickup_location || "Main Branch";
-  const originalMethod =
-    approvedTx || String(order.order_channel || "").toLowerCase() === "online"
+  const originalMethod = isCashOrder
+    ? "Cash"
+    : approvedTx || String(order.order_channel || "").toLowerCase() === "online"
       ? "ABA_KHQR"
       : order.payment_method || "Cash";
 
@@ -378,6 +387,7 @@ export async function approveRefundCase({
   pool,
   refundCaseId = null,
   orderId = null,
+  caseType = null,
   actor,
   approvedAmount = null,
   allowPartialOverride = false,
@@ -400,14 +410,34 @@ export async function approveRefundCase({
     await client.query("BEGIN");
     inTransaction = true;
 
+    const cleanCaseType = caseType ? String(caseType).trim().toUpperCase() : null;
     const caseRes = refundCaseId
       ? await client.query("SELECT * FROM refund_cases WHERE id = $1 FOR UPDATE", [refundCaseId])
-      : await client.query("SELECT * FROM refund_cases WHERE order_id = $1 FOR UPDATE", [orderId]);
+      : cleanCaseType
+        ? await client.query(
+            "SELECT * FROM refund_cases WHERE order_id = $1 AND case_type = $2 ORDER BY id ASC FOR UPDATE",
+            [orderId, cleanCaseType]
+          )
+        : await client.query(
+            "SELECT * FROM refund_cases WHERE order_id = $1 ORDER BY id ASC FOR UPDATE",
+            [orderId]
+          );
 
     if (caseRes.rows.length === 0) {
       await client.query("ROLLBACK");
       inTransaction = false;
       return { ok: false, statusCode: 404, error: "Refund case not found." };
+    }
+    if (!refundCaseId && caseRes.rows.length > 1) {
+      await client.query("ROLLBACK");
+      inTransaction = false;
+      return {
+        ok: false,
+        statusCode: 409,
+        code: "AMBIGUOUS_REFUND_CASE",
+        error: `Order #${orderId} has ${caseRes.rows.length} refund cases. Specify refundCaseId to select the intended case.`,
+        cases: caseRes.rows.map(formatRefundCaseForDisplay),
+      };
     }
 
     const refundCase = caseRes.rows[0];
@@ -533,6 +563,7 @@ export async function completeRefundCase({
   pool,
   refundCaseId = null,
   orderId = null,
+  caseType = null,
   actor,
   amount = null,
   refundMethod = null,
@@ -546,7 +577,7 @@ export async function completeRefundCase({
   fetchImpl = fetch,
   auditLogger = logAuditEvent,
 }) {
-  const lockKey = refundCaseId ? `case:${refundCaseId}` : `order:${orderId}`;
+  const lockKey = refundCaseId ? `case:${refundCaseId}` : `order:${orderId}:${caseType || "any"}`;
   return withRefundLock(lockKey, async () => {
     const role = String(actor?.role || "").toLowerCase();
     const client = await pool.connect();
@@ -556,14 +587,34 @@ export async function completeRefundCase({
       await client.query("BEGIN");
       inTransaction = true;
 
+      const cleanCaseType = caseType ? String(caseType).trim().toUpperCase() : null;
       const caseRes = refundCaseId
         ? await client.query("SELECT * FROM refund_cases WHERE id = $1 FOR UPDATE", [refundCaseId])
-        : await client.query("SELECT * FROM refund_cases WHERE order_id = $1 FOR UPDATE", [orderId]);
+        : cleanCaseType
+          ? await client.query(
+              "SELECT * FROM refund_cases WHERE order_id = $1 AND case_type = $2 ORDER BY id ASC FOR UPDATE",
+              [orderId, cleanCaseType]
+            )
+          : await client.query(
+              "SELECT * FROM refund_cases WHERE order_id = $1 ORDER BY id ASC FOR UPDATE",
+              [orderId]
+            );
 
       if (caseRes.rows.length === 0) {
         await client.query("ROLLBACK");
         inTransaction = false;
         return { ok: false, statusCode: 404, error: "Refund case not found." };
+      }
+      if (!refundCaseId && caseRes.rows.length > 1) {
+        await client.query("ROLLBACK");
+        inTransaction = false;
+        return {
+          ok: false,
+          statusCode: 409,
+          code: "AMBIGUOUS_REFUND_CASE",
+          error: `Order #${orderId} has ${caseRes.rows.length} refund cases. Specify refundCaseId to select the intended case.`,
+          cases: caseRes.rows.map(formatRefundCaseForDisplay),
+        };
       }
 
       const refundCase = caseRes.rows[0];
@@ -977,20 +1028,44 @@ export async function getCustomerRefundStatus(db, orderId) {
   if (!db || db.isMock) return null;
   try {
     const res = await db.query(
-      "SELECT * FROM refund_cases WHERE order_id = $1 LIMIT 1",
+      "SELECT * FROM refund_cases WHERE order_id = $1 ORDER BY id ASC",
       [orderId]
     );
     if (res.rows.length === 0) return null;
-    const formatted = formatRefundCaseForDisplay(res.rows[0]);
+    const cases = res.rows.map(formatRefundCaseForDisplay);
+    if (cases.length === 1) {
+      const formatted = cases[0];
+      return {
+        status: formatted.customerStatus,
+        label: formatted.customerLabel,
+        amountOwed: formatted.amountOwed,
+        refundedAmount: formatted.refundedAmount,
+        currency: formatted.currency,
+        refundMethod: formatted.refundMethod,
+        confirmationReference: formatted.confirmationReference,
+        completedAt: formatted.completedAt,
+        cases,
+      };
+    }
+
+    const totalOwedCents = cases.reduce(
+      (sum, c) => sum + (c.status === REFUND_CASE_STATUSES.COMPLETED ? 0 : toCents(c.amountOwed)),
+      0
+    );
+    const totalRefundedCents = cases.reduce((sum, c) => sum + toCents(c.refundedAmount), 0);
+    const allCompleted = cases.every((c) => c.status === REFUND_CASE_STATUSES.COMPLETED);
+    const latestCompleted = [...cases].reverse().find((c) => c.status === REFUND_CASE_STATUSES.COMPLETED) || null;
+
     return {
-      status: formatted.customerStatus,
-      label: formatted.customerLabel,
-      amountOwed: formatted.amountOwed,
-      refundedAmount: formatted.refundedAmount,
-      currency: formatted.currency,
-      refundMethod: formatted.refundMethod,
-      confirmationReference: formatted.confirmationReference,
-      completedAt: formatted.completedAt,
+      status: allCompleted ? "COMPLETED" : "PENDING",
+      label: allCompleted ? "Refund completed" : "Refund pending",
+      amountOwed: centsToDecimal(totalOwedCents).toFixed(2),
+      refundedAmount: centsToDecimal(totalRefundedCents).toFixed(2),
+      currency: cases[0].currency || DEFAULT_CURRENCY,
+      refundMethod: latestCompleted ? latestCompleted.refundMethod : null,
+      confirmationReference: latestCompleted ? latestCompleted.confirmationReference : null,
+      completedAt: latestCompleted ? latestCompleted.completedAt : null,
+      cases,
     };
   } catch {
     return null;
