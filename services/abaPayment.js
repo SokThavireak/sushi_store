@@ -59,6 +59,61 @@ export function convertUsdToSettlementCurrency(usdAmount, currency = DEFAULT_CUR
 }
 
 /**
+ * Resolve an in-store settlement quote strictly from the locked order's stored
+ * amount AND stored currency. A requested currency or controller default must
+ * never reinterpret what the stored amount means.
+ */
+export function resolveOrderSettlementQuote(order, requestedCurrency = null, env = process.env) {
+  const storedCurrency = String(order?.currency || DEFAULT_CURRENCY).trim().toUpperCase();
+  const normalizedStored = normalizeAmount(order?.total_price);
+  const hasRequested =
+    requestedCurrency !== null &&
+    requestedCurrency !== undefined &&
+    String(requestedCurrency).trim() !== "";
+  const targetCurrency = hasRequested
+    ? String(requestedCurrency).trim().toUpperCase()
+    : storedCurrency;
+
+  if (!SUPPORTED_IN_STORE_CURRENCIES.includes(storedCurrency)) {
+    const err = new Error(`Unsupported stored order currency: ${storedCurrency}.`);
+    err.code = "PAYMENT_METHOD_CURRENCY_UNSUPPORTED";
+    throw err;
+  }
+
+  if (!SUPPORTED_IN_STORE_CURRENCIES.includes(targetCurrency)) {
+    const err = new Error(`Unsupported settlement currency: ${requestedCurrency}. Choose USD or KHR.`);
+    err.code = "INVALID_CURRENCY";
+    throw err;
+  }
+
+  if (storedCurrency === "USD") {
+    return {
+      storedCurrency: "USD",
+      ...convertUsdToSettlementCurrency(normalizedStored.numeric, targetCurrency, env),
+    };
+  }
+
+  // Legacy KHR stored order: only KHR settlement at the exact stored KHR amount is supported.
+  if (targetCurrency !== "KHR") {
+    const err = new Error(
+      `Cross-currency settlement (${targetCurrency}) is not supported for a stored ${storedCurrency} order. Collect ${storedCurrency} in Cash.`
+    );
+    err.code = "PAYMENT_METHOD_CURRENCY_UNSUPPORTED";
+    throw err;
+  }
+
+  return {
+    storedCurrency: "KHR",
+    currency: "KHR",
+    baseUsdAmount: null,
+    exchangeRate: 1,
+    amountNumeric: normalizedStored.numeric,
+    amountFormatted: normalizedStored.formatted,
+    displayAmount: `${Math.round(normalizedStored.numeric).toLocaleString("en-US")} KHR`,
+  };
+}
+
+/**
  * Format UTC timestamp as YYYYMMDDHHmmss required by ABA PayWay.
  */
 export function formatPayWayReqTime(date = new Date()) {
@@ -112,7 +167,8 @@ export function getAbaConfig(env = process.env) {
 
   const appBaseUrl = (env.BASE_URL || "").trim().replace(/\/+$/, "");
   const lifetimeMinutes = Number(env.ABA_QR_LIFETIME_MINUTES) || DEFAULT_QR_LIFETIME_MINUTES;
-  const supportsKhr = String(env.ABA_KHQR_SUPPORTS_KHR || "").trim().toLowerCase() === "true";
+  // Current ABA PayWay KHQR integration supports USD only regardless of ABA_KHQR_SUPPORTS_KHR.
+  const supportsKhr = false;
 
   return {
     merchantId,
@@ -123,7 +179,7 @@ export function getAbaConfig(env = process.env) {
     appBaseUrl,
     lifetimeMinutes,
     supportsKhr,
-    supportedCurrencies: supportsKhr ? ["USD", "KHR"] : ["USD"],
+    supportedCurrencies: ["USD"],
     isConfigured: Boolean(merchantId && apiKey),
   };
 }

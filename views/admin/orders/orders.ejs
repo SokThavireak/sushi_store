@@ -594,6 +594,9 @@
                 return;
             }
             const r = data.receipt;
+            const receiptTotalText = String(r.currency || 'USD').toUpperCase() === 'KHR'
+                ? `${Math.round(Number(r.totalAmount)).toLocaleString('en-US')} KHR`
+                : `$${r.totalAmount} ${r.currency}`;
             const itemsList = (r.items || []).map(i => `<li>${i.quantity}x ${i.name} — $${Number(i.lineTotal).toFixed(2)}</li>`).join('');
             Swal.fire({
                 title: `Receipt ${r.receiptNumber}${r.reprint ? ' (Reprint)' : ''}`,
@@ -604,7 +607,7 @@
                     <hr class="my-2" />
                     <ul class="list-disc pl-5 space-y-1">${itemsList}</ul>
                     <hr class="my-2" />
-                    <p class="text-base font-bold">Total Paid: $${r.totalAmount} ${r.currency}</p>
+                    <p class="text-base font-bold">Total Paid: ${receiptTotalText}</p>
                 </div>`,
                 confirmButtonText: 'Close',
                 background: document.documentElement.classList.contains('dark') ? '#111827' : '#fff',
@@ -617,36 +620,67 @@
 
     async function checkoutOrder(orderId, amount) {
         stopKhqrPoll();
-        let usdTotal = Number(amount).toFixed(2);
+        let storedCurrency = 'USD';
+        let storedTotal = Number(amount).toFixed(2);
         let storeRate = 4100;
-        let khrDisplay = `${Math.round(Number(amount) * storeRate).toLocaleString('en-US')} KHR`;
-        let khrKhqrSupported = false;
-        let summaryHtml = `<p class="text-sm">Total Amount Due: <strong>$${usdTotal} USD</strong></p>`;
+        let usdOption = { currency: 'USD', amount: storedTotal, displayAmount: `$${storedTotal} USD`, supported: true, cashSupported: true, khqrSupported: true };
+        let khrOption = { currency: 'KHR', amount: Math.round(Number(amount) * storeRate).toFixed(2), displayAmount: `${Math.round(Number(amount) * storeRate).toLocaleString('en-US')} KHR`, supported: true, cashSupported: true, khqrSupported: false };
+        let orderKhqrSupported = true;
+        let selectedCurrency = 'USD';
+        let summaryHtml = `<p class="text-sm">Total Amount Due: <strong>$${storedTotal} USD</strong></p>`;
         let tableLabel = `Order #${orderId}`;
         try {
             const sRes = await fetch(`/api/staff/orders/${orderId}/checkout-summary`, { headers: { Accept: 'application/json' } });
             const sData = await sRes.json();
             if (sRes.ok) {
                 tableLabel = `Table ${sData.tableNumber || 'N/A'} · Order #${orderId}`;
-                usdTotal = sData.totalAmount || usdTotal;
+                storedCurrency = String(sData.currency || 'USD').toUpperCase();
+                storedTotal = sData.totalAmount || storedTotal;
                 if (sData.currencyOptions) {
                     storeRate = sData.currencyOptions.storeKhrPerUsd || storeRate;
-                    khrDisplay = sData.currencyOptions.khr ? sData.currencyOptions.khr.displayAmount : khrDisplay;
-                    khrKhqrSupported = Boolean(sData.currencyOptions.khr && sData.currencyOptions.khr.khqrSupported);
+                    usdOption = sData.currencyOptions.usd || usdOption;
+                    khrOption = sData.currencyOptions.khr || khrOption;
+                    orderKhqrSupported = Boolean(sData.currencyOptions.khqrSupported);
+                    selectedCurrency = sData.currencyOptions.defaultCurrency || storedCurrency;
+                } else {
+                    selectedCurrency = storedCurrency;
+                    orderKhqrSupported = storedCurrency === 'USD';
                 }
+
+                const optionsHtml = [];
+                if (usdOption && usdOption.supported !== false && (usdOption.cashSupported || usdOption.khqrSupported)) {
+                    optionsHtml.push(`<option value="USD"${selectedCurrency === 'USD' ? ' selected' : ''}>USD — ${usdOption.displayAmount}</option>`);
+                }
+                if (khrOption && khrOption.supported !== false && (khrOption.cashSupported || khrOption.khqrSupported)) {
+                    const rateSuffix = storedCurrency === 'USD' ? ` (Rate: ${Number(storeRate).toLocaleString('en-US')} KHR/USD)` : '';
+                    optionsHtml.push(`<option value="KHR"${selectedCurrency === 'KHR' ? ' selected' : ''}>KHR — ${khrOption.displayAmount}${rateSuffix}</option>`);
+                }
+
+                const storedDisplay = storedCurrency === 'KHR'
+                    ? (khrOption && khrOption.displayAmount ? khrOption.displayAmount : `${Math.round(Number(storedTotal)).toLocaleString('en-US')} KHR`)
+                    : `$${storedTotal} USD`;
+                const initialDueDisplay = selectedCurrency === 'KHR'
+                    ? (storedCurrency === 'USD'
+                        ? `${khrOption.displayAmount} (Rate: ${Number(storeRate).toLocaleString('en-US')} KHR/USD)`
+                        : khrOption.displayAmount)
+                    : usdOption.displayAmount;
+                const initialKhqrBlocked = selectedCurrency === 'KHR' || !orderKhqrSupported;
+                const khqrNoteText = !orderKhqrSupported
+                    ? `ABA KHQR supports USD orders only — settle this ${storedCurrency} order in ${storedCurrency} Cash.`
+                    : 'ABA KHQR processes USD only — collect KHR in Cash or switch to USD for ABA KHQR.';
+
                 const rows = (sData.items || []).map(i => `<li>${i.quantity}x ${i.name} — $${Number(i.lineTotal).toFixed(2)}</li>`).join('');
                 summaryHtml = `<div class="text-left text-sm space-y-2">
                     <p><strong>Branch:</strong> ${sData.branch || 'Main'} · <strong>Kitchen:</strong> ${sData.orderStatus}</p>
                     <ul class="list-disc pl-5 space-y-1">${rows}</ul>
-                    <p class="text-base font-bold pt-2 border-t">Order Total (USD): $${usdTotal} USD</p>
+                    <p class="text-base font-bold pt-2 border-t">Order Total (${storedCurrency}): ${storedDisplay}</p>
                     <div class="pt-2 border-t space-y-1.5">
                         <label for="cashier-currency-select" class="block text-xs font-semibold uppercase tracking-wide text-gray-500">Settlement Currency</label>
                         <select id="cashier-currency-select" class="w-full rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 px-3 py-2 text-sm font-medium">
-                            <option value="USD">USD — $${usdTotal} USD</option>
-                            <option value="KHR">KHR — ${khrDisplay} (Rate: ${Number(storeRate).toLocaleString('en-US')} KHR/USD)</option>
+                            ${optionsHtml.join('')}
                         </select>
-                        <p id="cashier-amount-due-preview" class="text-sm font-bold text-emerald-600">Amount Due: $${usdTotal} USD</p>
-                        <p id="cashier-khr-khqr-note" class="text-xs text-amber-600 hidden">ABA KHQR processes USD only — collect KHR in Cash or switch to USD for ABA KHQR.</p>
+                        <p id="cashier-amount-due-preview" class="text-sm font-bold text-emerald-600">Amount Due: ${initialDueDisplay}</p>
+                        <p id="cashier-khr-khqr-note" class="text-xs text-amber-600${initialKhqrBlocked ? '' : ' hidden'}">${khqrNoteText}</p>
                     </div>
                     ${sData.pendingPayment ? `<p class="text-xs text-amber-600">Pending ABA KHQR Ref: ${sData.pendingPayment.tranId}</p>` : ''}
                 </div>`;
@@ -655,13 +689,12 @@
             // Fall back to basic summary
         }
 
-        let selectedCurrency = 'USD';
         const result = await Swal.fire({
             title: `Checkout ${tableLabel}`,
             html: summaryHtml,
             icon: 'info',
             showCancelButton: true,
-            showDenyButton: true,
+            showDenyButton: orderKhqrSupported,
             confirmButtonColor: '#10b981',
             denyButtonColor: '#ef4444',
             cancelButtonColor: '#6b7280',
@@ -675,18 +708,33 @@
                 const sel = document.getElementById('cashier-currency-select');
                 const preview = document.getElementById('cashier-amount-due-preview');
                 const note = document.getElementById('cashier-khr-khqr-note');
-                if (sel) {
-                    sel.addEventListener('change', () => {
+                const syncCurrencyUi = () => {
+                    if (sel) {
                         selectedCurrency = sel.value === 'KHR' ? 'KHR' : 'USD';
-                        if (preview) {
-                            preview.textContent = selectedCurrency === 'KHR'
-                                ? `Amount Due: ${khrDisplay} (Rate: ${Number(storeRate).toLocaleString('en-US')} KHR/USD)`
-                                : `Amount Due: $${usdTotal} USD`;
-                        }
-                        if (note) {
-                            note.classList.toggle('hidden', !(selectedCurrency === 'KHR' && !khrKhqrSupported));
-                        }
-                    });
+                    }
+                    const selectedSupportsKhqr = selectedCurrency === 'USD'
+                        ? Boolean(usdOption && usdOption.khqrSupported)
+                        : Boolean(khrOption && khrOption.khqrSupported);
+                    if (preview) {
+                        preview.textContent = selectedCurrency === 'KHR'
+                            ? (storedCurrency === 'USD'
+                                ? `Amount Due: ${khrOption.displayAmount} (Rate: ${Number(storeRate).toLocaleString('en-US')} KHR/USD)`
+                                : `Amount Due: ${khrOption.displayAmount}`)
+                            : `Amount Due: ${usdOption.displayAmount}`;
+                    }
+                    if (note) {
+                        note.classList.toggle('hidden', selectedSupportsKhqr);
+                    }
+                    const denyBtn = Swal.getDenyButton();
+                    if (denyBtn) {
+                        denyBtn.disabled = !selectedSupportsKhqr;
+                        denyBtn.classList.toggle('opacity-50', !selectedSupportsKhqr);
+                        denyBtn.classList.toggle('cursor-not-allowed', !selectedSupportsKhqr);
+                    }
+                };
+                syncCurrencyUi();
+                if (sel) {
+                    sel.addEventListener('change', syncCurrencyUi);
                 }
             },
             preConfirm: () => {
@@ -703,8 +751,10 @@
 
         if (result.isConfirmed) {
             const dueText = selectedCurrency === 'KHR'
-                ? `${khrDisplay} (Rate: ${Number(storeRate).toLocaleString('en-US')} KHR/USD · Base: $${usdTotal} USD)`
-                : `$${usdTotal} USD`;
+                ? (storedCurrency === 'USD'
+                    ? `${khrOption.displayAmount} (Rate: ${Number(storeRate).toLocaleString('en-US')} KHR/USD · Base: $${storedTotal} USD)`
+                    : khrOption.displayAmount)
+                : `$${storedTotal} USD`;
             const cashConfirm = await Swal.fire({
                 title: 'Confirm Cash Received',
                 text: `Confirm you have received ${dueText} in cash for ${tableLabel}?`,

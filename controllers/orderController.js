@@ -27,7 +27,7 @@ export const processStaffCheckout = async (req, res) => {
         orderId,
         actor: req.user,
         confirmCashReceived: confirm_cash_received === true,
-        currency: currency || null,
+        currency: currency ?? null,
         env: req.env || process.env,
         ip: req.ip,
       });
@@ -50,7 +50,7 @@ export const processStaffCheckout = async (req, res) => {
         pool,
         orderId,
         actor: req.user,
-        currency: currency || "USD",
+        currency: currency ?? null,
         ip: req.ip,
         env: req.env || process.env,
         ...(req.abaClient ? { abaClient: req.abaClient } : {}),

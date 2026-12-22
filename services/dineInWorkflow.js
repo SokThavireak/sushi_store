@@ -1,13 +1,14 @@
 import {
   DEFAULT_CURRENCY,
+  SUPPORTED_IN_STORE_CURRENCIES,
   checkAbaTransaction,
-  convertUsdToSettlementCurrency,
   evaluateAbaCheckResponse,
   generateAbaKhqr,
   generateTranId,
   getAbaConfig,
   getStoreKhrPerUsd,
   normalizeAmount,
+  resolveOrderSettlementQuote,
 } from "./abaPayment.js";
 import {
   isOnlineOrder,
@@ -417,9 +418,93 @@ export async function getDineInCheckoutSummary({ pool, orderId, actor, env = pro
       : Promise.resolve({ rows: [] }),
   ]);
 
-  const usdQuote = convertUsdToSettlementCurrency(order.total_price, "USD", env);
-  const khrQuote = convertUsdToSettlementCurrency(order.total_price, "KHR", env);
-  const abaConfig = getAbaConfig(env);
+  const storedCurrency = String(order.currency || DEFAULT_CURRENCY).trim().toUpperCase();
+  const normalizedStored = normalizeAmount(order.total_price);
+  const storeKhrPerUsd = getStoreKhrPerUsd(env);
+
+  let currencyOptions;
+  if (storedCurrency === "USD") {
+    const usdQuote = resolveOrderSettlementQuote(order, "USD", env);
+    const khrQuote = resolveOrderSettlementQuote(order, "KHR", env);
+    currencyOptions = {
+      baseCurrency: "USD",
+      defaultCurrency: "USD",
+      baseUsdAmount: usdQuote.amountFormatted,
+      storeKhrPerUsd,
+      khqrSupported: true,
+      usd: {
+        currency: "USD",
+        amount: usdQuote.amountFormatted,
+        amountNumeric: usdQuote.amountNumeric,
+        displayAmount: usdQuote.displayAmount,
+        supported: true,
+        cashSupported: true,
+        khqrSupported: true,
+      },
+      khr: {
+        currency: "KHR",
+        amount: khrQuote.amountFormatted,
+        amountNumeric: khrQuote.amountNumeric,
+        displayAmount: khrQuote.displayAmount,
+        supported: true,
+        cashSupported: true,
+        khqrSupported: false,
+      },
+    };
+  } else if (storedCurrency === "KHR") {
+    const khrQuote = resolveOrderSettlementQuote(order, "KHR", env);
+    currencyOptions = {
+      baseCurrency: "KHR",
+      defaultCurrency: "KHR",
+      baseUsdAmount: null,
+      storeKhrPerUsd,
+      khqrSupported: false,
+      usd: {
+        currency: "USD",
+        amount: null,
+        amountNumeric: null,
+        displayAmount: null,
+        supported: false,
+        cashSupported: false,
+        khqrSupported: false,
+      },
+      khr: {
+        currency: "KHR",
+        amount: khrQuote.amountFormatted,
+        amountNumeric: khrQuote.amountNumeric,
+        displayAmount: khrQuote.displayAmount,
+        supported: true,
+        cashSupported: true,
+        khqrSupported: false,
+      },
+    };
+  } else {
+    currencyOptions = {
+      baseCurrency: storedCurrency,
+      defaultCurrency: storedCurrency,
+      baseUsdAmount: null,
+      storeKhrPerUsd,
+      khqrSupported: false,
+      usd: {
+        currency: "USD",
+        amount: null,
+        amountNumeric: null,
+        displayAmount: null,
+        supported: false,
+        cashSupported: false,
+        khqrSupported: false,
+      },
+      khr: {
+        currency: "KHR",
+        amount: null,
+        amountNumeric: null,
+        displayAmount: null,
+        supported: false,
+        cashSupported: false,
+        khqrSupported: false,
+      },
+    };
+  }
 
   return {
     ok: true,
@@ -432,28 +517,9 @@ export async function getDineInCheckoutSummary({ pool, orderId, actor, env = pro
       paymentStatus: order.payment_status || "UNPAID",
       orderStatus: order.status,
       paymentMethod: order.payment_method,
-      totalAmount: usdQuote.amountFormatted,
-      currency: order.currency || DEFAULT_CURRENCY,
-      currencyOptions: {
-        baseCurrency: "USD",
-        baseUsdAmount: usdQuote.amountFormatted,
-        storeKhrPerUsd: getStoreKhrPerUsd(env),
-        usd: {
-          currency: "USD",
-          amount: usdQuote.amountFormatted,
-          displayAmount: usdQuote.displayAmount,
-          cashSupported: true,
-          khqrSupported: true,
-        },
-        khr: {
-          currency: "KHR",
-          amount: khrQuote.amountFormatted,
-          amountNumeric: khrQuote.amountNumeric,
-          displayAmount: khrQuote.displayAmount,
-          cashSupported: true,
-          khqrSupported: Boolean(abaConfig.supportsKhr),
-        },
-      },
+      totalAmount: normalizedStored.formatted,
+      currency: storedCurrency,
+      currencyOptions,
       items,
       chefTicket: formatChefTicket(ticketRes.rows[0] || null),
       pendingPayment:
@@ -610,6 +676,21 @@ export async function settleDineInCashOrder({
       };
     }
 
+    // Resolve and validate settlement quote from the locked order's stored amount & currency BEFORE mutating anything.
+    let settlementQuote;
+    try {
+      settlementQuote = resolveOrderSettlementQuote(lockedOrder, currency, env);
+    } catch (curErr) {
+      await client.query("ROLLBACK");
+      inTransaction = false;
+      return {
+        ok: false,
+        statusCode: 400,
+        code: curErr.code || "INVALID_CURRENCY",
+        error: curErr.message,
+      };
+    }
+
     // Keep kitchen progress (`status`) separate from payment settlement!
     const updateRes = await client.query(
       `UPDATE orders
@@ -635,31 +716,6 @@ export async function settleDineInCashOrder({
     }
 
     const updatedOrder = updateRes.rows[0];
-    let settlementQuote;
-    try {
-      const requestedCurrency = currency || updatedOrder.currency || DEFAULT_CURRENCY;
-      const baseUsd =
-        String(updatedOrder.currency || DEFAULT_CURRENCY).toUpperCase() === "KHR" && !currency
-          ? {
-              currency: "KHR",
-              baseUsdAmount: null,
-              exchangeRate: 1,
-              amountNumeric: Number(updatedOrder.total_price),
-              amountFormatted: Number(updatedOrder.total_price).toFixed(2),
-              displayAmount: `${Math.round(Number(updatedOrder.total_price)).toLocaleString("en-US")} KHR`,
-            }
-          : convertUsdToSettlementCurrency(updatedOrder.total_price, requestedCurrency, env);
-      settlementQuote = baseUsd;
-    } catch (curErr) {
-      await client.query("ROLLBACK");
-      inTransaction = false;
-      return {
-        ok: false,
-        statusCode: 400,
-        code: curErr.code || "INVALID_CURRENCY",
-        error: curErr.message,
-      };
-    }
 
     let receipt = null;
     try {
@@ -752,7 +808,7 @@ export async function initiateDineInKhqrPayment({
   pool,
   orderId,
   actor,
-  currency = DEFAULT_CURRENCY,
+  currency = null,
   ip = "unknown",
   env = process.env,
   abaClient = { generateAbaKhqr },
@@ -776,22 +832,26 @@ export async function initiateDineInKhqrPayment({
     };
   }
 
-  const upperCurrency = String(currency || DEFAULT_CURRENCY).trim().toUpperCase();
-  if (upperCurrency !== "USD" && upperCurrency !== "KHR") {
-    return {
-      ok: false,
-      statusCode: 400,
-      code: "INVALID_CURRENCY",
-      error: `Unsupported settlement currency: ${currency}. Choose USD or KHR.`,
-    };
-  }
-  if (upperCurrency === "KHR" && !abaConfig.supportsKhr) {
-    return {
-      ok: false,
-      statusCode: 400,
-      code: "PAYMENT_METHOD_CURRENCY_UNSUPPORTED",
-      error: "ABA PayWay KHQR cannot process KHR. Collect KHR in Cash or switch to USD for ABA KHQR.",
-    };
+  const hasRequestedCurrency =
+    currency !== null && currency !== undefined && String(currency).trim() !== "";
+  if (hasRequestedCurrency) {
+    const requestedCurrency = String(currency).trim().toUpperCase();
+    if (!SUPPORTED_IN_STORE_CURRENCIES.includes(requestedCurrency)) {
+      return {
+        ok: false,
+        statusCode: 400,
+        code: "INVALID_CURRENCY",
+        error: `Unsupported settlement currency: ${currency}. Choose USD or KHR.`,
+      };
+    }
+    if (requestedCurrency !== "USD") {
+      return {
+        ok: false,
+        statusCode: 400,
+        code: "PAYMENT_METHOD_CURRENCY_UNSUPPORTED",
+        error: "ABA PayWay KHQR supports USD only. Collect KHR in Cash or switch to USD for a USD order.",
+      };
+    }
   }
 
   const client = await pool.connect();
@@ -864,6 +924,18 @@ export async function initiateDineInKhqrPayment({
         paymentMethod: settledVia,
         error: `Order #${lockedOrder.id} is already settled via ${settledVia}.`,
         receipt: formatCustomerReceipt(existingReceiptRow, { reprint: true }),
+      };
+    }
+
+    const storedCurrency = String(lockedOrder.currency || DEFAULT_CURRENCY).trim().toUpperCase();
+    if (storedCurrency !== "USD") {
+      await client.query("ROLLBACK");
+      inTransaction = false;
+      return {
+        ok: false,
+        statusCode: 400,
+        code: "PAYMENT_METHOD_CURRENCY_UNSUPPORTED",
+        error: `ABA PayWay KHQR supports USD orders only. Order #${lockedOrder.id} is stored in ${storedCurrency} and must be settled in ${storedCurrency} Cash.`,
       };
     }
 

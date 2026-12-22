@@ -10,7 +10,9 @@ import { Pool } from "pg";
 import {
   buildGenerateQrPayload,
   convertUsdToSettlementCurrency,
+  getAbaConfig,
   getStoreKhrPerUsd,
+  resolveOrderSettlementQuote,
 } from "../services/abaPayment.js";
 import {
   getCustomerReceiptForOrder,
@@ -18,7 +20,30 @@ import {
   initiateDineInKhqrPayment,
   settleDineInCashOrder,
 } from "../services/dineInWorkflow.js";
+import {
+  getStaffCheckoutSummaryApi,
+  processStaffCheckout,
+} from "../controllers/orderController.js";
 import { createOrderFromCart } from "../services/paymentWorkflow.js";
+
+function invokeController(handler, req) {
+  return new Promise((resolve, reject) => {
+    const res = {
+      statusCode: 200,
+      body: null,
+      status(code) {
+        this.statusCode = code;
+        return this;
+      },
+      json(payload) {
+        this.body = payload;
+        resolve({ statusCode: this.statusCode, body: payload });
+        return this;
+      },
+    };
+    Promise.resolve(handler(req, res)).catch(reject);
+  });
+}
 
 const REPO_ROOT = process.cwd();
 const TEST_ENV = {
@@ -104,7 +129,7 @@ async function createDisposablePgCluster() {
   };
 }
 
-test("Currency conversion: $11.00 USD at 4,100 KHR/USD converts to 45,100 KHR and blocks KHR in USD-only ABA payload builder", () => {
+test("Currency conversion: $11.00 USD at 4,100 KHR/USD converts to 45,100 KHR; legacy 44,000 KHR stays 44,000 KHR; ABA KHQR enforces USD-only even if ABA_KHQR_SUPPORTS_KHR=true", () => {
   assert.equal(getStoreKhrPerUsd(TEST_ENV), 4100);
   const khr = convertUsdToSettlementCurrency(11.0, "KHR", TEST_ENV);
   assert.equal(khr.currency, "KHR");
@@ -117,6 +142,23 @@ test("Currency conversion: $11.00 USD at 4,100 KHR/USD converts to 45,100 KHR an
   const usd = convertUsdToSettlementCurrency(11.0, "USD", TEST_ENV);
   assert.equal(usd.currency, "USD");
   assert.equal(usd.amountFormatted, "11.00");
+
+  // Legacy KHR order quote starts from stored KHR amount and never multiplies by 4,100
+  const legacyKhr = resolveOrderSettlementQuote({ total_price: "44000.00", currency: "KHR" }, "KHR", TEST_ENV);
+  assert.equal(legacyKhr.currency, "KHR");
+  assert.equal(legacyKhr.amountFormatted, "44000.00");
+  assert.equal(legacyKhr.displayAmount, "44,000 KHR");
+  assert.equal(legacyKhr.exchangeRate, 1);
+
+  assert.throws(
+    () => resolveOrderSettlementQuote({ total_price: "44000.00", currency: "KHR" }, "USD", TEST_ENV),
+    (err) => err.code === "PAYMENT_METHOD_CURRENCY_UNSUPPORTED"
+  );
+
+  // ABA_KHQR_SUPPORTS_KHR=true must not advertise or enable KHR in USD-only provider integration
+  const flagOnConfig = getAbaConfig({ ...TEST_ENV, ABA_KHQR_SUPPORTS_KHR: "true" });
+  assert.equal(flagOnConfig.supportsKhr, false);
+  assert.deepEqual(flagOnConfig.supportedCurrencies, ["USD"]);
 
   // Never send a riel amount to ABA labeled as USD or unsupported KHR
   assert.throws(
@@ -262,6 +304,211 @@ test("Disposable PG 18 ($11 order at 4,100 KHR/USD): online requests USD 11.00; 
   assert.equal(rcptFinal.ok, true);
   assert.equal(rcptFinal.receipt.totalAmount, "45100.00");
   assert.equal(rcptFinal.receipt.currency, "KHR");
+
+  // 5) USD $11 order through staff checkout route: KHR QR MUST be rejected even when ABA_KHQR_SUPPORTS_KHR=true
+  const usdRouteOrderId = (
+    await pg.pool.query(
+      `INSERT INTO orders (user_id, total_price, payment_method, pickup_location, status, table_number, order_channel, payment_status, currency, fulfillment_type)
+       VALUES (50, 11.00, 'Unpaid', 'Murakami Central', 'Preparing', 'T-USD-FLAG', 'counter', 'UNPAID', 'USD', 'dine_in')
+       RETURNING id`
+    )
+  ).rows[0].id;
+  await pg.pool.query("INSERT INTO order_items (order_id, product_id, quantity, price) VALUES ($1, 1, 2, 5.50)", [usdRouteOrderId]);
+
+  let usdKhrQrCalls = 0;
+  const usdKhrQrRes = await invokeController(processStaffCheckout, {
+    params: { id: String(usdRouteOrderId) },
+    body: { payment_method: "ABA_KHQR", currency: "KHR" },
+    user: cashier,
+    pool: pg.pool,
+    ip: "127.0.0.1",
+    env: { ...TEST_ENV, ABA_KHQR_SUPPORTS_KHR: "true" },
+    abaClient: {
+      generateAbaKhqr: async () => {
+        usdKhrQrCalls += 1;
+        throw new Error("ABA must not be called for KHR QR even when ABA_KHQR_SUPPORTS_KHR=true");
+      },
+    },
+  });
+  assert.equal(usdKhrQrRes.statusCode, 400);
+  assert.equal(usdKhrQrRes.body.code, "PAYMENT_METHOD_CURRENCY_UNSUPPORTED");
+  assert.equal(usdKhrQrCalls, 0);
+  assert.equal(
+    (await pg.verifyPool.query("SELECT COUNT(*)::int AS cnt FROM payment_transactions WHERE order_id = $1", [usdRouteOrderId])).rows[0].cnt,
+    0
+  );
+});
+
+test("Disposable PG 18 (legacy 44,000 KHR order via staff checkout route): all 6 QR matrix attempts produce 0 provider calls & 0 payment rows; KHR cash produces 44,000 KHR receipt; USD cash is rejected", async (t) => {
+  const pg = await createDisposablePgCluster();
+  t.after(async () => pg.cleanup());
+
+  const cashier = { id: 50, role: "cashier", email: "cashier.central@opulent.com", assigned_location_id: 1 };
+
+  const legacyOrderId = (
+    await pg.pool.query(
+      `INSERT INTO orders (user_id, total_price, payment_method, pickup_location, status, table_number, order_channel, payment_status, currency, fulfillment_type)
+       VALUES (50, 44000.00, 'Unpaid', 'Murakami Central', 'Preparing', 'T-LEG-KHR-1', 'counter', 'UNPAID', 'KHR', 'dine_in')
+       RETURNING id`
+    )
+  ).rows[0].id;
+  await pg.pool.query("INSERT INTO order_items (order_id, product_id, quantity, price) VALUES ($1, 1, 2, 22000.00)", [legacyOrderId]);
+
+  // 1) Checkout summary API reflects stored 44,000 KHR without multiplying by 4,100 and marks KHQR & USD unsupported even with flag=true
+  const summaryRes = await invokeController(getStaffCheckoutSummaryApi, {
+    params: { id: String(legacyOrderId) },
+    user: cashier,
+    pool: pg.pool,
+    env: { ...TEST_ENV, ABA_KHQR_SUPPORTS_KHR: "true" },
+  });
+  assert.equal(summaryRes.statusCode, 200);
+  assert.equal(summaryRes.body.totalAmount, "44000.00");
+  assert.equal(summaryRes.body.currency, "KHR");
+  assert.equal(summaryRes.body.currencyOptions.baseCurrency, "KHR");
+  assert.equal(summaryRes.body.currencyOptions.defaultCurrency, "KHR");
+  assert.equal(summaryRes.body.currencyOptions.khqrSupported, false);
+  assert.equal(summaryRes.body.currencyOptions.usd.supported, false);
+  assert.equal(summaryRes.body.currencyOptions.usd.cashSupported, false);
+  assert.equal(summaryRes.body.currencyOptions.usd.khqrSupported, false);
+  assert.equal(summaryRes.body.currencyOptions.khr.amount, "44000.00");
+  assert.equal(summaryRes.body.currencyOptions.khr.amountNumeric, 44000);
+  assert.equal(summaryRes.body.currencyOptions.khr.displayAmount, "44,000 KHR");
+  assert.equal(summaryRes.body.currencyOptions.khr.cashSupported, true);
+  assert.equal(summaryRes.body.currencyOptions.khr.khqrSupported, false);
+
+  // 2) Full 6-case QR matrix through processStaffCheckout:
+  //    ABA_KHQR_SUPPORTS_KHR (true / false) x requested currency ("USD" / "KHR" / omitted)
+  let providerCalls = 0;
+  const flagValues = ["true", "false"];
+  const requestedCurrencies = ["USD", "KHR", undefined];
+
+  for (const flag of flagValues) {
+    for (const reqCurrency of requestedCurrencies) {
+      const body = { payment_method: "ABA_KHQR" };
+      if (reqCurrency !== undefined) {
+        body.currency = reqCurrency;
+      }
+
+      const qrRes = await invokeController(processStaffCheckout, {
+        params: { id: String(legacyOrderId) },
+        body,
+        user: cashier,
+        pool: pg.pool,
+        ip: "127.0.0.1",
+        env: { ...TEST_ENV, ABA_KHQR_SUPPORTS_KHR: flag },
+        abaClient: {
+          generateAbaKhqr: async () => {
+            providerCalls += 1;
+            throw new Error(`ABA MUST NOT be called (flag=${flag}, currency=${String(reqCurrency)})`);
+          },
+        },
+      });
+
+      assert.equal(
+        qrRes.statusCode,
+        400,
+        `Expected 400 for legacy KHR QR with ABA_KHQR_SUPPORTS_KHR=${flag}, currency=${String(reqCurrency)}`
+      );
+      assert.equal(qrRes.body.code, "PAYMENT_METHOD_CURRENCY_UNSUPPORTED");
+    }
+  }
+
+  assert.equal(providerCalls, 0);
+  const txCountAfterSixQr = (
+    await pg.verifyPool.query("SELECT COUNT(*)::int AS cnt FROM payment_transactions WHERE order_id = $1", [legacyOrderId])
+  ).rows[0].cnt;
+  assert.equal(txCountAfterSixQr, 0);
+
+  const orderStateAfterSixQr = (
+    await pg.verifyPool.query("SELECT payment_status, payment_method, total_price, currency FROM orders WHERE id = $1", [legacyOrderId])
+  ).rows[0];
+  assert.equal(orderStateAfterSixQr.payment_status, "UNPAID");
+  assert.equal(orderStateAfterSixQr.payment_method, "Unpaid");
+  assert.equal(Number(orderStateAfterSixQr.total_price).toFixed(2), "44000.00");
+  assert.equal(orderStateAfterSixQr.currency, "KHR");
+
+  // 3) Unsupported cross-currency Cash (USD on legacy 44,000 KHR order) MUST be rejected before recording payment
+  const rejectedUsdCash = await invokeController(processStaffCheckout, {
+    params: { id: String(legacyOrderId) },
+    body: { payment_method: "Cash", confirm_cash_received: true, currency: "USD" },
+    user: cashier,
+    pool: pg.pool,
+    ip: "127.0.0.1",
+    env: TEST_ENV,
+  });
+  assert.equal(rejectedUsdCash.statusCode, 400);
+  assert.equal(rejectedUsdCash.body.code, "PAYMENT_METHOD_CURRENCY_UNSUPPORTED");
+
+  const verifyAfterUsdCashReject = (
+    await pg.verifyPool.query("SELECT payment_status, payment_method FROM orders WHERE id = $1", [legacyOrderId])
+  ).rows[0];
+  assert.equal(verifyAfterUsdCashReject.payment_status, "UNPAID");
+  assert.equal(
+    (await pg.verifyPool.query("SELECT COUNT(*)::int AS cnt FROM customer_receipts WHERE order_id = $1", [legacyOrderId])).rows[0].cnt,
+    0
+  );
+
+  // 4) Legacy 44,000 KHR order paid in KHR Cash -> 44,000 KHR receipt (never multiplied by 4,100)
+  const khrCashRes = await invokeController(processStaffCheckout, {
+    params: { id: String(legacyOrderId) },
+    body: { payment_method: "Cash", confirm_cash_received: true, currency: "KHR" },
+    user: cashier,
+    pool: pg.pool,
+    ip: "127.0.0.1",
+    env: TEST_ENV,
+  });
+  assert.equal(khrCashRes.statusCode, 200);
+  assert.equal(khrCashRes.body.collectedCurrency, "KHR");
+  assert.equal(khrCashRes.body.collectedAmount, "44000.00");
+  assert.equal(khrCashRes.body.displayAmount, "44,000 KHR");
+  assert.equal(khrCashRes.body.exchangeRate, 1);
+  assert.equal(khrCashRes.body.receipt.totalAmount, "44000.00");
+  assert.equal(khrCashRes.body.receipt.currency, "KHR");
+
+  // Verify committed cash receipt from independent connection (verifyPool)
+  const verifyOrder1 = (
+    await pg.verifyPool.query("SELECT total_price, currency, payment_status, payment_method FROM orders WHERE id = $1", [legacyOrderId])
+  ).rows[0];
+  assert.equal(Number(verifyOrder1.total_price).toFixed(2), "44000.00");
+  assert.equal(verifyOrder1.currency, "KHR");
+  assert.equal(verifyOrder1.payment_status, "PAID");
+  assert.equal(verifyOrder1.payment_method, "Cash");
+
+  const verifyReceipt1 = (
+    await pg.verifyPool.query("SELECT total_amount, currency, payment_method FROM customer_receipts WHERE order_id = $1", [legacyOrderId])
+  ).rows[0];
+  assert.equal(Number(verifyReceipt1.total_amount).toFixed(2), "44000.00");
+  assert.equal(verifyReceipt1.currency, "KHR");
+  assert.equal(verifyReceipt1.payment_method, "Cash");
+
+  // 5) Second legacy 44,000 KHR order with omitted currency defaults to stored KHR -> 44,000 KHR receipt on verifyPool
+  const legacyOrderId2 = (
+    await pg.pool.query(
+      `INSERT INTO orders (user_id, total_price, payment_method, pickup_location, status, table_number, order_channel, payment_status, currency, fulfillment_type)
+       VALUES (50, 44000.00, 'Unpaid', 'Murakami Central', 'Preparing', 'T-LEG-KHR-2', 'counter', 'UNPAID', 'KHR', 'dine_in')
+       RETURNING id`
+    )
+  ).rows[0].id;
+  await pg.pool.query("INSERT INTO order_items (order_id, product_id, quantity, price) VALUES ($1, 1, 2, 22000.00)", [legacyOrderId2]);
+
+  const omittedCashRes = await invokeController(processStaffCheckout, {
+    params: { id: String(legacyOrderId2) },
+    body: { payment_method: "Cash", confirm_cash_received: true },
+    user: cashier,
+    pool: pg.pool,
+    ip: "127.0.0.1",
+    env: TEST_ENV,
+  });
+  assert.equal(omittedCashRes.statusCode, 200);
+  assert.equal(omittedCashRes.body.collectedCurrency, "KHR");
+  assert.equal(omittedCashRes.body.collectedAmount, "44000.00");
+
+  const verifyReceipt2 = (
+    await pg.verifyPool.query("SELECT total_amount, currency, payment_method FROM customer_receipts WHERE order_id = $1", [legacyOrderId2])
+  ).rows[0];
+  assert.equal(Number(verifyReceipt2.total_amount).toFixed(2), "44000.00");
+  assert.equal(verifyReceipt2.currency, "KHR");
+  assert.equal(verifyReceipt2.payment_method, "Cash");
 });
 
 test("Cashier orders.ejs renders USD/KHR selector, store rate preview, and KHR KHQR guard note cleanly", async () => {
