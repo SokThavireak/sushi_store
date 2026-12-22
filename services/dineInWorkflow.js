@@ -1,10 +1,12 @@
 import {
   DEFAULT_CURRENCY,
   checkAbaTransaction,
+  convertUsdToSettlementCurrency,
   evaluateAbaCheckResponse,
   generateAbaKhqr,
   generateTranId,
   getAbaConfig,
+  getStoreKhrPerUsd,
   normalizeAmount,
 } from "./abaPayment.js";
 import {
@@ -265,9 +267,25 @@ async function loadOrderItemsWithNames(client, orderId) {
   });
 }
 
-async function ensureSingleCustomerReceipt(client, { order, paymentMethod, tranId = null, apv = null, settledBy = null }) {
+async function ensureSingleCustomerReceipt(
+  client,
+  {
+    order,
+    paymentMethod,
+    tranId = null,
+    apv = null,
+    settledBy = null,
+    collectedAmount = null,
+    collectedCurrency = null,
+  }
+) {
   const items = await loadOrderItemsWithNames(client, order.id);
   const receiptNumber = `RCPT-${order.id}`;
+  const finalAmount =
+    collectedAmount !== null && collectedAmount !== undefined
+      ? Number(collectedAmount).toFixed(2)
+      : Number(order.total_price).toFixed(2);
+  const finalCurrency = collectedCurrency || order.currency || DEFAULT_CURRENCY;
 
   const insertRes = await client.query(
     `INSERT INTO customer_receipts (
@@ -284,8 +302,8 @@ async function ensureSingleCustomerReceipt(client, { order, paymentMethod, tranI
       order.table_number || null,
       order.fulfillment_type || "dine_in",
       JSON.stringify(items),
-      Number(order.total_price).toFixed(2),
-      order.currency || DEFAULT_CURRENCY,
+      finalAmount,
+      finalCurrency,
       paymentMethod,
       tranId,
       apv,
@@ -374,7 +392,7 @@ export async function getCustomerReceiptForOrder({ pool, orderId, actor = null }
 /**
  * Load exact table order checkout summary for the cashier screen (items, server total, pending KHQR, receipt).
  */
-export async function getDineInCheckoutSummary({ pool, orderId, actor }) {
+export async function getDineInCheckoutSummary({ pool, orderId, actor, env = process.env }) {
   const orderRes = await pool.query("SELECT * FROM orders WHERE id = $1", [orderId]);
   if (orderRes.rows.length === 0) {
     return { ok: false, statusCode: 404, error: "Order not found" };
@@ -399,6 +417,10 @@ export async function getDineInCheckoutSummary({ pool, orderId, actor }) {
       : Promise.resolve({ rows: [] }),
   ]);
 
+  const usdQuote = convertUsdToSettlementCurrency(order.total_price, "USD", env);
+  const khrQuote = convertUsdToSettlementCurrency(order.total_price, "KHR", env);
+  const abaConfig = getAbaConfig(env);
+
   return {
     ok: true,
     statusCode: 200,
@@ -410,8 +432,28 @@ export async function getDineInCheckoutSummary({ pool, orderId, actor }) {
       paymentStatus: order.payment_status || "UNPAID",
       orderStatus: order.status,
       paymentMethod: order.payment_method,
-      totalAmount: Number(order.total_price).toFixed(2),
+      totalAmount: usdQuote.amountFormatted,
       currency: order.currency || DEFAULT_CURRENCY,
+      currencyOptions: {
+        baseCurrency: "USD",
+        baseUsdAmount: usdQuote.amountFormatted,
+        storeKhrPerUsd: getStoreKhrPerUsd(env),
+        usd: {
+          currency: "USD",
+          amount: usdQuote.amountFormatted,
+          displayAmount: usdQuote.displayAmount,
+          cashSupported: true,
+          khqrSupported: true,
+        },
+        khr: {
+          currency: "KHR",
+          amount: khrQuote.amountFormatted,
+          amountNumeric: khrQuote.amountNumeric,
+          displayAmount: khrQuote.displayAmount,
+          cashSupported: true,
+          khqrSupported: Boolean(abaConfig.supportsKhr),
+        },
+      },
       items,
       chefTicket: formatChefTicket(ticketRes.rows[0] || null),
       pendingPayment:
@@ -435,6 +477,8 @@ export async function settleDineInCashOrder({
   orderId,
   actor,
   confirmCashReceived = false,
+  currency = null,
+  env = process.env,
   ip = "unknown",
   auditLogger = logAuditEvent,
 }) {
@@ -591,12 +635,40 @@ export async function settleDineInCashOrder({
     }
 
     const updatedOrder = updateRes.rows[0];
+    let settlementQuote;
+    try {
+      const requestedCurrency = currency || updatedOrder.currency || DEFAULT_CURRENCY;
+      const baseUsd =
+        String(updatedOrder.currency || DEFAULT_CURRENCY).toUpperCase() === "KHR" && !currency
+          ? {
+              currency: "KHR",
+              baseUsdAmount: null,
+              exchangeRate: 1,
+              amountNumeric: Number(updatedOrder.total_price),
+              amountFormatted: Number(updatedOrder.total_price).toFixed(2),
+              displayAmount: `${Math.round(Number(updatedOrder.total_price)).toLocaleString("en-US")} KHR`,
+            }
+          : convertUsdToSettlementCurrency(updatedOrder.total_price, requestedCurrency, env);
+      settlementQuote = baseUsd;
+    } catch (curErr) {
+      await client.query("ROLLBACK");
+      inTransaction = false;
+      return {
+        ok: false,
+        statusCode: 400,
+        code: curErr.code || "INVALID_CURRENCY",
+        error: curErr.message,
+      };
+    }
+
     let receipt = null;
     try {
       const receiptOutcome = await ensureSingleCustomerReceipt(client, {
         order: updatedOrder,
         paymentMethod: "Cash",
         settledBy: actor ? actor.id : null,
+        collectedAmount: settlementQuote.amountFormatted,
+        collectedCurrency: settlementQuote.currency,
       });
       if (!receiptOutcome || !receiptOutcome.row) {
         throw new Error("Mandatory customer receipt was not persisted.");
@@ -632,6 +704,9 @@ export async function settleDineInCashOrder({
         order_channel: updatedOrder.order_channel || "counter",
         table_number: updatedOrder.table_number || null,
         receiptNumber: receipt ? receipt.receiptNumber : null,
+        collectedCurrency: settlementQuote.currency,
+        collectedAmount: settlementQuote.amountFormatted,
+        exchangeRate: settlementQuote.exchangeRate,
       },
       ip,
     });
@@ -646,6 +721,11 @@ export async function settleDineInCashOrder({
         paymentStatus: updatedOrder.payment_status,
         orderStatus: updatedOrder.status,
         paidAt: updatedOrder.paid_at,
+        collectedCurrency: settlementQuote.currency,
+        collectedAmount: settlementQuote.amountFormatted,
+        displayAmount: settlementQuote.displayAmount,
+        exchangeRate: settlementQuote.exchangeRate,
+        baseUsdAmount: settlementQuote.baseUsdAmount,
         receipt,
       },
     };
@@ -672,6 +752,7 @@ export async function initiateDineInKhqrPayment({
   pool,
   orderId,
   actor,
+  currency = DEFAULT_CURRENCY,
   ip = "unknown",
   env = process.env,
   abaClient = { generateAbaKhqr },
@@ -692,6 +773,24 @@ export async function initiateDineInKhqrPayment({
       statusCode: 503,
       code: "PAYMENT_PROVIDER_UNAVAILABLE",
       error: "ABA PayWay KHQR is not configured on the server.",
+    };
+  }
+
+  const upperCurrency = String(currency || DEFAULT_CURRENCY).trim().toUpperCase();
+  if (upperCurrency !== "USD" && upperCurrency !== "KHR") {
+    return {
+      ok: false,
+      statusCode: 400,
+      code: "INVALID_CURRENCY",
+      error: `Unsupported settlement currency: ${currency}. Choose USD or KHR.`,
+    };
+  }
+  if (upperCurrency === "KHR" && !abaConfig.supportsKhr) {
+    return {
+      ok: false,
+      statusCode: 400,
+      code: "PAYMENT_METHOD_CURRENCY_UNSUPPORTED",
+      error: "ABA PayWay KHQR cannot process KHR. Collect KHR in Cash or switch to USD for ABA KHQR.",
     };
   }
 

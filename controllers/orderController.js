@@ -18,7 +18,7 @@ import { retryPendingTelegramNotifications } from "../services/telegramNotificat
 export const processStaffCheckout = async (req, res) => {
   try {
     const orderId = req.params.id;
-    const { payment_method, confirm_cash_received } = req.body || {};
+    const { payment_method, confirm_cash_received, currency } = req.body || {};
     const pool = req.pool;
 
     if (payment_method === "Cash") {
@@ -27,6 +27,8 @@ export const processStaffCheckout = async (req, res) => {
         orderId,
         actor: req.user,
         confirmCashReceived: confirm_cash_received === true,
+        currency: currency || null,
+        env: req.env || process.env,
         ip: req.ip,
       });
       if (!result.ok) {
@@ -48,6 +50,7 @@ export const processStaffCheckout = async (req, res) => {
         pool,
         orderId,
         actor: req.user,
+        currency: currency || "USD",
         ip: req.ip,
         env: req.env || process.env,
         ...(req.abaClient ? { abaClient: req.abaClient } : {}),
@@ -80,6 +83,7 @@ export const getStaffCheckoutSummaryApi = async (req, res) => {
       pool: req.pool,
       orderId: req.params.id,
       actor: req.user,
+      env: req.env || process.env,
     });
     if (!result.ok) {
       return res.status(result.statusCode).json({ error: result.error, ...(result.code ? { code: result.code } : {}) });

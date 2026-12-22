@@ -617,18 +617,37 @@
 
     async function checkoutOrder(orderId, amount) {
         stopKhqrPoll();
-        let summaryHtml = `<p class="text-sm">Total Amount Due: <strong>$${Number(amount).toFixed(2)} USD</strong></p>`;
+        let usdTotal = Number(amount).toFixed(2);
+        let storeRate = 4100;
+        let khrDisplay = `${Math.round(Number(amount) * storeRate).toLocaleString('en-US')} KHR`;
+        let khrKhqrSupported = false;
+        let summaryHtml = `<p class="text-sm">Total Amount Due: <strong>$${usdTotal} USD</strong></p>`;
         let tableLabel = `Order #${orderId}`;
         try {
             const sRes = await fetch(`/api/staff/orders/${orderId}/checkout-summary`, { headers: { Accept: 'application/json' } });
             const sData = await sRes.json();
             if (sRes.ok) {
                 tableLabel = `Table ${sData.tableNumber || 'N/A'} · Order #${orderId}`;
+                usdTotal = sData.totalAmount || usdTotal;
+                if (sData.currencyOptions) {
+                    storeRate = sData.currencyOptions.storeKhrPerUsd || storeRate;
+                    khrDisplay = sData.currencyOptions.khr ? sData.currencyOptions.khr.displayAmount : khrDisplay;
+                    khrKhqrSupported = Boolean(sData.currencyOptions.khr && sData.currencyOptions.khr.khqrSupported);
+                }
                 const rows = (sData.items || []).map(i => `<li>${i.quantity}x ${i.name} — $${Number(i.lineTotal).toFixed(2)}</li>`).join('');
                 summaryHtml = `<div class="text-left text-sm space-y-2">
                     <p><strong>Branch:</strong> ${sData.branch || 'Main'} · <strong>Kitchen:</strong> ${sData.orderStatus}</p>
                     <ul class="list-disc pl-5 space-y-1">${rows}</ul>
-                    <p class="text-base font-bold pt-2 border-t">Server Total: $${sData.totalAmount} ${sData.currency}</p>
+                    <p class="text-base font-bold pt-2 border-t">Order Total (USD): $${usdTotal} USD</p>
+                    <div class="pt-2 border-t space-y-1.5">
+                        <label for="cashier-currency-select" class="block text-xs font-semibold uppercase tracking-wide text-gray-500">Settlement Currency</label>
+                        <select id="cashier-currency-select" class="w-full rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 px-3 py-2 text-sm font-medium">
+                            <option value="USD">USD — $${usdTotal} USD</option>
+                            <option value="KHR">KHR — ${khrDisplay} (Rate: ${Number(storeRate).toLocaleString('en-US')} KHR/USD)</option>
+                        </select>
+                        <p id="cashier-amount-due-preview" class="text-sm font-bold text-emerald-600">Amount Due: $${usdTotal} USD</p>
+                        <p id="cashier-khr-khqr-note" class="text-xs text-amber-600 hidden">ABA KHQR processes USD only — collect KHR in Cash or switch to USD for ABA KHQR.</p>
+                    </div>
                     ${sData.pendingPayment ? `<p class="text-xs text-amber-600">Pending ABA KHQR Ref: ${sData.pendingPayment.tranId}</p>` : ''}
                 </div>`;
             }
@@ -636,6 +655,7 @@
             // Fall back to basic summary
         }
 
+        let selectedCurrency = 'USD';
         const result = await Swal.fire({
             title: `Checkout ${tableLabel}`,
             html: summaryHtml,
@@ -650,13 +670,44 @@
             cancelButtonText: 'Cancel',
             background: document.documentElement.classList.contains('dark') ? '#111827' : '#fff',
             color: document.documentElement.classList.contains('dark') ? '#fff' : '#000',
-            customClass: { popup: 'rounded-2xl shadow-xl font-sans' }
+            customClass: { popup: 'rounded-2xl shadow-xl font-sans' },
+            didOpen: () => {
+                const sel = document.getElementById('cashier-currency-select');
+                const preview = document.getElementById('cashier-amount-due-preview');
+                const note = document.getElementById('cashier-khr-khqr-note');
+                if (sel) {
+                    sel.addEventListener('change', () => {
+                        selectedCurrency = sel.value === 'KHR' ? 'KHR' : 'USD';
+                        if (preview) {
+                            preview.textContent = selectedCurrency === 'KHR'
+                                ? `Amount Due: ${khrDisplay} (Rate: ${Number(storeRate).toLocaleString('en-US')} KHR/USD)`
+                                : `Amount Due: $${usdTotal} USD`;
+                        }
+                        if (note) {
+                            note.classList.toggle('hidden', !(selectedCurrency === 'KHR' && !khrKhqrSupported));
+                        }
+                    });
+                }
+            },
+            preConfirm: () => {
+                const sel = document.getElementById('cashier-currency-select');
+                if (sel) selectedCurrency = sel.value === 'KHR' ? 'KHR' : 'USD';
+                return selectedCurrency;
+            },
+            preDeny: () => {
+                const sel = document.getElementById('cashier-currency-select');
+                if (sel) selectedCurrency = sel.value === 'KHR' ? 'KHR' : 'USD';
+                return selectedCurrency;
+            }
         });
 
         if (result.isConfirmed) {
+            const dueText = selectedCurrency === 'KHR'
+                ? `${khrDisplay} (Rate: ${Number(storeRate).toLocaleString('en-US')} KHR/USD · Base: $${usdTotal} USD)`
+                : `$${usdTotal} USD`;
             const cashConfirm = await Swal.fire({
                 title: 'Confirm Cash Received',
-                text: `Confirm you have received $${Number(amount).toFixed(2)} USD in cash for ${tableLabel}?`,
+                text: `Confirm you have received ${dueText} in cash for ${tableLabel}?`,
                 icon: 'question',
                 showCancelButton: true,
                 confirmButtonColor: '#10b981',
@@ -666,14 +717,14 @@
                 color: document.documentElement.classList.contains('dark') ? '#fff' : '#000',
             });
             if (cashConfirm.isConfirmed) {
-                processPayment(orderId, 'Cash', true);
+                processPayment(orderId, 'Cash', true, selectedCurrency);
             }
         } else if (result.isDenied) {
-            processPayment(orderId, 'ABA_KHQR', false);
+            processPayment(orderId, 'ABA_KHQR', false, selectedCurrency);
         }
     }
 
-    async function processPayment(orderId, method, confirmCashReceived = false) {
+    async function processPayment(orderId, method, confirmCashReceived = false, currency = 'USD') {
         stopKhqrPoll();
         Swal.fire({
             title: 'Processing...',
@@ -689,6 +740,7 @@
                 headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
                 body: JSON.stringify({
                     payment_method: method,
+                    currency,
                     ...(method === 'Cash' ? { confirm_cash_received: confirmCashReceived } : {})
                 })
             });

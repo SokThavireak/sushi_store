@@ -6,6 +6,57 @@ export const ABA_CHECK_TRANSACTION_PATH = "/api/payment-gateway/v1/payments/chec
 export const DEFAULT_QR_LIFETIME_MINUTES = 15;
 export const DEFAULT_QR_IMAGE_TEMPLATE = "template3_color";
 export const DEFAULT_CURRENCY = "USD";
+export const DEFAULT_STORE_KHR_PER_USD = 4100;
+export const SUPPORTED_IN_STORE_CURRENCIES = ["USD", "KHR"];
+
+/**
+ * Resolve the configured store KHR-per-USD exchange rate (defaults to 4,100 KHR/USD).
+ */
+export function getStoreKhrPerUsd(env = process.env) {
+  const raw = env.STORE_KHR_PER_USD ?? env.KHR_PER_USD ?? "";
+  if (String(raw).trim() === "") return DEFAULT_STORE_KHR_PER_USD;
+  const rate = Number(raw);
+  if (!Number.isFinite(rate) || rate <= 0) {
+    throw new Error("Invalid STORE_KHR_PER_USD exchange rate configuration");
+  }
+  return rate;
+}
+
+/**
+ * Convert a saved USD order total into the cashier-selected settlement currency (USD or KHR).
+ * Menu prices and saved order totals remain in USD; KHR is rounded to whole riel.
+ */
+export function convertUsdToSettlementCurrency(usdAmount, currency = DEFAULT_CURRENCY, env = process.env) {
+  const normalizedUsd = normalizeAmount(usdAmount);
+  const upperCurrency = String(currency || DEFAULT_CURRENCY).trim().toUpperCase();
+  if (!SUPPORTED_IN_STORE_CURRENCIES.includes(upperCurrency)) {
+    const err = new Error(`Unsupported settlement currency: ${currency}. Choose USD or KHR.`);
+    err.code = "INVALID_CURRENCY";
+    throw err;
+  }
+
+  if (upperCurrency === "USD") {
+    return {
+      currency: "USD",
+      baseUsdAmount: normalizedUsd.formatted,
+      exchangeRate: 1,
+      amountNumeric: normalizedUsd.numeric,
+      amountFormatted: normalizedUsd.formatted,
+      displayAmount: `$${normalizedUsd.formatted} USD`,
+    };
+  }
+
+  const rate = getStoreKhrPerUsd(env);
+  const khrWhole = Math.round(normalizedUsd.numeric * rate);
+  return {
+    currency: "KHR",
+    baseUsdAmount: normalizedUsd.formatted,
+    exchangeRate: rate,
+    amountNumeric: khrWhole,
+    amountFormatted: khrWhole.toFixed(2),
+    displayAmount: `${khrWhole.toLocaleString("en-US")} KHR`,
+  };
+}
 
 /**
  * Format UTC timestamp as YYYYMMDDHHmmss required by ABA PayWay.
@@ -61,6 +112,7 @@ export function getAbaConfig(env = process.env) {
 
   const appBaseUrl = (env.BASE_URL || "").trim().replace(/\/+$/, "");
   const lifetimeMinutes = Number(env.ABA_QR_LIFETIME_MINUTES) || DEFAULT_QR_LIFETIME_MINUTES;
+  const supportsKhr = String(env.ABA_KHQR_SUPPORTS_KHR || "").trim().toLowerCase() === "true";
 
   return {
     merchantId,
@@ -70,6 +122,8 @@ export function getAbaConfig(env = process.env) {
     checkTransactionUrl: `${baseUrl}${ABA_CHECK_TRANSACTION_PATH}`,
     appBaseUrl,
     lifetimeMinutes,
+    supportsKhr,
+    supportedCurrencies: supportsKhr ? ["USD", "KHR"] : ["USD"],
     isConfigured: Boolean(merchantId && apiKey),
   };
 }
