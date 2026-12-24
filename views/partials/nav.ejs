@@ -22,9 +22,9 @@
       <!-- RIGHT: Bag / Cart, Admin Portal & Mobile Toggle -->
       <div class="flex items-center gap-5 sm:gap-7">
         
-        <!-- Cart / Bag Trigger -->
-        <button onclick="toggleCartDrawer()" class="relative flex items-center gap-2 text-xs uppercase tracking-[0.2em] text-sand hover:text-gold transition-colors group focus:outline-none">
-          <span class="font-cinzel text-xs hidden sm:inline">Bag</span>
+        <!-- Cart / Bag Trigger (Desktop only; mobile uses Dining Bag inside Menu sidebar) -->
+        <button onclick="toggleCartDrawer()" class="hidden sm:flex relative items-center gap-2 text-xs uppercase tracking-[0.2em] text-sand hover:text-gold transition-colors group focus:outline-none">
+          <span class="font-cinzel text-xs">Bag</span>
           <div class="relative w-8 h-8 rounded-full border border-white/10 group-hover:border-gold/50 flex items-center justify-center transition-colors">
             <i class="fa-solid fa-bag-shopping text-[13px] text-gold"></i>
             <span id="cart-item-count" class="absolute -top-1 -right-1 w-4 h-4 bg-gold text-[#0B0C10] font-bold text-[9px] rounded-full flex items-center justify-center">0</span>
@@ -39,8 +39,8 @@
             </a>
           <% } %>
 
-          <!-- Profile Dropdown Trigger -->
-          <div class="relative">
+          <!-- Profile Dropdown Trigger (Desktop only; mobile uses account links inside Menu sidebar) -->
+          <div class="hidden sm:block relative">
             <button onclick="toggleProfileDropdown()" class="w-8 h-8 rounded-full border border-white/15 text-sand hover:border-gold/60 hover:text-gold flex items-center justify-center transition-colors text-xs focus:outline-none">
               <i class="fa-regular fa-user"></i>
             </button>
@@ -62,7 +62,7 @@
             </div>
           </div>
         <% } else { %>
-          <a href="/login" class="text-xs uppercase tracking-[0.22em] text-gold hover:text-white transition-colors">
+          <a href="/login" class="hidden sm:inline-block text-xs uppercase tracking-[0.22em] text-gold hover:text-white transition-colors">
             Sign In
           </a>
         <% } %>
